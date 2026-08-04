@@ -1,0 +1,9 @@
+aiocqhttp==1.4.4
+aiofiles==25.1.0
+aiohttp==3.13.3
+faiss-cpu>=1.7.4
+numpy>=1.24.0
+openai==2.26.0
+tavily==1.1.0
+httpx==0.28.1
+pydantic==2.12.5

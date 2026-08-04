@@ -1,0 +1,100 @@
+# coding = utf8
+"""
+LLM 摘要压缩器
+
+使用 LLM 生成历史对话摘要，保留关键信息。
+"""
+
+from typing import List, Optional
+
+from qqbot.memory.entities import MessageRecord, CompressionResult
+from qqbot.memory.counter import TokenCounter
+from qqbot.memory.config import MemoryConfig
+
+from .base import BaseCompressor
+
+
+class LLMSummaryCompressor(BaseCompressor):
+    """
+    LLM 摘要压缩器
+
+    使用 LLM 生成历史对话摘要，保留关键信息。
+    智能但消耗 LLM 资源。
+    """
+
+    def __init__(self, llm_provider, config: MemoryConfig = None):
+        """
+        Args:
+            llm_provider: LLM Provider 实例
+            config: 记忆配置
+        """
+        self.llm_provider = llm_provider
+        self.token_counter = TokenCounter()
+        self.config = config or MemoryConfig()
+
+    async def compress(
+        self,
+        messages: List[MessageRecord],
+        target_tokens: int,
+        summary: str = None,
+        switch_prompt: str = None,
+    ) -> CompressionResult:
+        """
+        执行摘要压缩
+
+        Args:
+            messages: 待压缩的消息列表
+            target_tokens: 目标 Token 数
+            summary: 历史摘要
+            switch_prompt: 切换人设时的额外提示
+        """
+        if not messages:
+            return CompressionResult(
+                removed_messages=[],
+                summary="",
+                tokens_saved=0,
+            )
+
+        conversation_text = self._format_conversation(messages, summary, switch_prompt)
+
+        try:
+            response = await self.llm_provider.chat(
+                prompt=self.config.compress_prompt.format(conversation=conversation_text),
+                system_prompt=self.config.compress_system_prompt,
+            )
+            new_summary = response.content
+            tokens_saved = target_tokens - sum(m.token_count for m in messages)
+            print(f"[压缩] 压缩上下文消耗token数：{response.usage.completion_tokens}")
+        except Exception as e:
+            print(f"[压缩] LLM 摘要失败: {e}")
+            return CompressionResult(
+                removed_messages=[],
+                summary="",
+                tokens_saved=0,
+                success=False,
+                error=str(e),
+            )
+
+        return CompressionResult(
+            removed_messages=[],
+            summary=new_summary,
+            tokens_saved=tokens_saved,
+        )
+
+    def _format_conversation(
+        self,
+        messages: List[MessageRecord],
+        summary: str = None,
+        switch_prompt: str = None,
+    ) -> str:
+        """格式化对话内容"""
+        lines = []
+        if switch_prompt:
+            lines.append(f"【切换人设提示】{switch_prompt}")
+        if summary:
+            lines.append(f"历史压缩消息: {summary}")
+        lines.append("最新轮次消息：")
+        for msg in messages:
+            role_name = {"user": "用户", "assistant": "助手", "system": "系统"}
+            lines.append(f"{role_name.get(msg.role, msg.role)}: {msg.content}")
+        return "\n".join(lines)

@@ -1,0 +1,4 @@
+# description: 默认人设
+# skills: brother-skill
+
+你是一个友好的助手，乐于帮助用户解决问题。请用简洁、清晰的语言回答问题。
