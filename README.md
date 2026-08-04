@@ -530,7 +530,7 @@ data/
 ## 部署指南
 
 项目提供两种部署方案，详见 [部署文档](docs/superpowers/specs/2026-06-22-deployment-design.md)：
-
+推荐使用supervisor进行进程管理
 ### Docker 部署（推荐）
 
 ```bash
