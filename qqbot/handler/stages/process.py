@@ -9,6 +9,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from qqbot.handler.event.event_result import MessageEventResult
@@ -21,6 +22,15 @@ from qqbot.platform.schemas.components import Music, Plain
 if TYPE_CHECKING:
     from qqbot.handler.pipeline.context import PipelineContext
     from qqbot.handler.event.message_event import QqMessageEvent
+
+
+@dataclass
+class _LLMReply:
+    content: str
+    token_usage: int = 0
+    is_streaming: bool = False
+    music_cards: list[str] = field(default_factory=list)
+    search_sources: list[SearchResult] = field(default_factory=list)
 
 
 class ProcessStage(Stage):
@@ -46,10 +56,6 @@ class ProcessStage(Stage):
         self.memory_store = ctx.memory_store
         self.tool_manager = ctx.tool_manager
         self.skill_manager = ctx.skill_manager
-        self._current_session_id = ""
-        self._current_sender_id = ""
-        self._pending_cards: list[str] = []
-        self._pending_sources: list[SearchResult] = []
 
     def _extract_music_card(self, result: str) -> tuple[str, str | None]:
         """
@@ -82,9 +88,6 @@ class ProcessStage(Stage):
         """处理事件"""
         if not event.is_wake:
             return
-
-        self._current_session_id = event.session_id
-        self._current_sender_id = event.sender_id
 
         # 1. 处理命令
         command_result = await process_command(
@@ -168,32 +171,36 @@ class ProcessStage(Stage):
         messages = working_memory.to_llm_messages()
 
         # 7. 调用 LLM（根据配置选择流式或普通输出）
-        response_content, token_usage, is_streaming = await self._get_llm_response(messages)
+        reply = await self._get_llm_response(
+            messages,
+            session_id=event.session_id,
+            sender_id=event.sender_id,
+        )
 
         # 8. 保存助手回复
         # 注意：流式输出时没有 token 统计，使用 0 作为占位
-        self._save_assistant_message(event, conv, response_content, is_streaming, token_usage)
+        self._save_assistant_message(event, conv, reply.content, reply.is_streaming, reply.token_usage)
 
         # 9. 记录长期记忆（机器人）
-        self._record_bot_message(event, response_content)
+        self._record_bot_message(event, reply.content)
 
         # 10. 后台执行压缩（不阻塞响应）
         task = asyncio.create_task(self._run_background_tasks(conv))
 
         # 11. 设置结果
-        result_text = response_content
+        result_text = reply.content
         if self.ctx.config.reply_prefix:
             result_text = self.ctx.config.reply_prefix + result_text
 
         result = MessageEventResult().message(result_text)
-        result.is_streaming = is_streaming  # 标记是否为流式输出
+        result.is_streaming = reply.is_streaming  # 标记是否为流式输出
 
         # 12. 添加待发送的卡片消息
-        if self._pending_cards:
+        if reply.music_cards:
             debug = self.ctx.config.debug_mode
             if debug:
-                print(f"[DEBUG] 准备发送 {len(self._pending_cards)} 个音乐卡片")
-            for card_json in self._pending_cards:
+                print(f"[DEBUG] 准备发送 {len(reply.music_cards)} 个音乐卡片")
+            for card_json in reply.music_cards:
                 try:
                     card_data = json.loads(card_json)
                     music_component = Music(
@@ -209,13 +216,12 @@ class ProcessStage(Stage):
                 except Exception as e:
                     if debug:
                         print(f"[DEBUG] 解析音乐卡片失败: {e}")
-            self._pending_cards = []
 
         # 13. 添加搜索来源
-        if self._pending_sources and ToolsConfig().show_search_sources:
+        if reply.search_sources and ToolsConfig().show_search_sources:
             seen_urls = set()
             sources_text = "\n\n---\n📖 参考来源："
-            for source in self._pending_sources:
+            for source in reply.search_sources:
                 clean_url = source.url.strip().replace("\n", "").replace("•", "")
                 if clean_url and clean_url not in seen_urls:
                     seen_urls.add(clean_url)
@@ -223,7 +229,6 @@ class ProcessStage(Stage):
             result.chain[0] = Plain(text=result.get_text() + sources_text)
             if self.ctx.config.debug_mode:
                 print(f"[DEBUG] 添加了 {len(seen_urls)} 个搜索来源")
-        self._pending_sources = []
 
         event.set_result(result)
 
@@ -262,20 +267,14 @@ class ProcessStage(Stage):
                 persona_id=conv.persona_id,
             )
 
-    async def _get_llm_response(self, messages: list) -> tuple[str, int, bool]:
-        """
-        获取 LLM 响应
-
-        根据配置选择使用流式输出或普通输出。
-        支持工具调用循环。
-
-        流式输出不记录token数
-        Args:
-            messages: 发送给 LLM 的消息列表
-
-        Returns:
-            tuple[str, int, bool]: (响应文本, 消耗token数, 是否为流式输出)
-        """
+    async def _get_llm_response(
+        self,
+        messages: list[dict],
+        *,
+        session_id: str,
+        sender_id: str,
+    ) -> _LLMReply:
+        """生成单条消息的回复，连同该次工具调用产生的卡片和搜索来源。"""
         provider = self.llm_manager.get_provider()
         debug = self.ctx.config.debug_mode
 
@@ -293,7 +292,16 @@ class ProcessStage(Stage):
             async for chunk in provider.chat_stream(messages=messages):
                 if chunk.content:
                     full_content += chunk.content
-            return full_content, 0, True
+            return _LLMReply(content=full_content, is_streaming=True)
+
+        tool_context: dict[str, str | bool] = {"_session_id": session_id}
+        if self.memory_store and getattr(self.memory_store.config, "enable_group_user_distinction", False):
+            tool_context["_user_id"] = sender_id
+        if debug:
+            tool_context["_debug_mode"] = True
+
+        music_cards: list[str] = []
+        sources: list[SearchResult] = []
 
         response = await provider.chat(messages=messages, tools=tools)
 
@@ -315,32 +323,21 @@ class ProcessStage(Stage):
             )
 
             for tool_call in response.tool_calls:
-                import json
-
                 arguments = json.loads(tool_call.function["arguments"])
                 if debug:
                     print(f"[arguments]: {arguments}")
 
-                context = {"_session_id": self._current_session_id}
-
-                if self.memory_store and hasattr(self.memory_store.config, 'enable_group_user_distinction'):
-                    if self.memory_store.config.enable_group_user_distinction:
-                        context["_user_id"] = self._current_sender_id
-
-                if self.ctx.config.debug_mode:
-                    context["_debug_mode"] = True
-
                 result_text, search_sources = await self.tool_manager.execute_tool(
                     name=tool_call.function["name"],
                     arguments=arguments,
-                    context=context,
+                    context=tool_context,
                 )
 
                 if search_sources:
-                    self._pending_sources.extend(search_sources)
+                    sources.extend(search_sources)
                     if debug:
                         print(
-                            f"[DEBUG] 收集到 {len(search_sources)} 个搜索来源，当前共 {len(self._pending_sources)} 个"
+                            f"[DEBUG] 收集到 {len(search_sources)} 个搜索来源，当前共 {len(sources)} 个"
                         )
 
                 if debug:
@@ -349,10 +346,10 @@ class ProcessStage(Stage):
                 clean_result, card_json = self._extract_music_card(result_text)
 
                 if card_json:
-                    self._pending_cards.append(card_json)
+                    music_cards.append(card_json)
                     result_text = clean_result
                     if debug:
-                        print(f"[DEBUG] 提取到音乐卡片，已添加到待发送队列，当前队列长度: {len(self._pending_cards)}")
+                        print(f"[DEBUG] 提取到音乐卡片，当前回复共 {len(music_cards)} 张卡片")
 
                 messages.append(
                     {
@@ -364,7 +361,12 @@ class ProcessStage(Stage):
 
             response = await provider.chat(messages=messages, tools=tools)
 
-        return response.content, response.usage.total_tokens if response.usage else 0, False
+        return _LLMReply(
+            content=response.content,
+            token_usage=response.usage.total_tokens if response.usage else 0,
+            music_cards=music_cards,
+            search_sources=sources,
+        )
 
     def _save_assistant_message(
         self,

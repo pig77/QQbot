@@ -96,7 +96,9 @@ class MessageConsumer:
         Args:
             qbm: QQ消息对象
         """
-        session_id = qbm.group_id if qbm.group_id else qbm.sender.user_id
+        session_id = qbm.session_id
+        if not session_id:
+            session_id = f"group_{qbm.group_id}" if qbm.group_id else f"private_{qbm.sender.user_id}"
         lock = self._session_locks[session_id]
 
         async with lock:
