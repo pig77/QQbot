@@ -134,8 +134,7 @@ class BaseLLMProvider(abc.ABC):
              ]
              response = await provider.chat(messages=messages)
         """
-        formatted_messages = self._prepare_messages(prompt, messages, system_prompt)
-        # print(formatted_messages)
+        formatted_messages = self.prepare_messages(prompt, messages, system_prompt)
 
         api_kwargs = {
             "model": self.model,
@@ -211,7 +210,7 @@ class BaseLLMProvider(abc.ABC):
              async for chunk in provider.chat_stream("讲个故事"):
                  print(chunk.content, end="", flush=True)
         """
-        formatted_messages = self._prepare_messages(prompt, messages, system_prompt)
+        formatted_messages = self.prepare_messages(prompt, messages, system_prompt)
 
         stream = await self.client.chat.completions.create(
             model=self.model,
@@ -236,14 +235,14 @@ class BaseLLMProvider(abc.ABC):
                     raw_response=chunk,
                 )
 
-    def _prepare_messages(
-        self,
+    @staticmethod
+    def prepare_messages(
         prompt: str | None = None,
         messages: list[Message] | list[dict] | None = None,
         system_prompt: str | None = None,
     ) -> list[dict]:
         """
-        准备消息列表（内部方法）
+        旧 Provider 和迁移期适配器共用相同的消息顺序。
 
         将各种输入格式统一转换为 OpenAI 兼容的消息列表格式。
 

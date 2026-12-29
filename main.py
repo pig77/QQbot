@@ -1,22 +1,20 @@
 # 文件位置: main.py
 
 import asyncio
+from contextlib import AsyncExitStack
 
+from qqbot.llm.factory import close_llms
 from qqbot.platform.aiocqhttp_adapter.aiocqhttp_socket import AiocqhttpAdapter
 
 
 async def main():
-    # # 创建消息总线
-    # message_bus = MessageBus(max_queue_size=100)
-    #
-    # # 设置消息处理器
-    # message_bus.set_message_handler(message_handler)
-
-    # 创建适配器（生产者）
     adapter = AiocqhttpAdapter()
 
-    # 运行服务
-    await adapter.run()
+    # 退出时按注册的逆序清理。先等正在处理的消息完成，再关闭模型连接。
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(close_llms)
+        cleanup.push_async_callback(adapter.message_bus.stop)
+        await adapter.run()
 
 
 if __name__ == "__main__":

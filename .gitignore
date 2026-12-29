@@ -25,9 +25,10 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
-
-
-
+script/
+plan
+*.md
+.env
 # Environments
 .env
 .envrc

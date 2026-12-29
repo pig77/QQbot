@@ -64,7 +64,9 @@ class LLMSummaryCompressor(BaseCompressor):
             )
             new_summary = response.content
             tokens_saved = target_tokens - sum(m.token_count for m in messages)
-            print(f"[压缩] 压缩上下文消耗token数：{response.usage.completion_tokens}")
+            # 部分模型只返回摘要正文，缺少用量统计不影响本次压缩结果。
+            if response.usage is not None:
+                print(f"[压缩] 摘要输出 token 数：{response.usage.completion_tokens}")
         except Exception as e:
             print(f"[压缩] LLM 摘要失败: {e}")
             return CompressionResult(
