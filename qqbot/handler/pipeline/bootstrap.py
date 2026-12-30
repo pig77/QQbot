@@ -7,22 +7,14 @@ Pipeline 初始化
 
 from typing import TYPE_CHECKING
 
-from qqbot.llm import get_manager
+from qqbot.config.settings import Settings, load_settings
+from qqbot.llm.factory import get_llm
+from qqbot.llm_tools.manager import ToolManager
+from qqbot.llm_tools.qqmusic_tool.qqmusic_tool import QQMusicTool
+from qqbot.llm_tools.search_tool.search_tool import SearchTool
 from .context import PipelineContext
 from .dispatcher import PipelineDispatcher
 from .stage import Stage
-from ...llm.embedding_providers.config import OllamaEmbeddingConfig
-from ...llm.providers.config.qwen_config import QwenConfig
-from ...llm_tools.qqmusic_tool.qqmusic_tool import QQMusicTool
-from ...llm_tools.read_file_tool import ReadFileTool
-from ...llm_tools.search_tool.search_tool import SearchTool
-from ...llm_tools.write_tool.write_tool import WriteFileTool
-from ...llm_tools.vision_tool import AnalyzeImageTool
-from ...llm_tools.image_gen_tool import GenerateImageTool
-from ...llm.vision_providers import QwenVisionProvider
-from ...llm.vision_providers.config import QwenVisionConfig
-from ...llm.image_gen_providers import QwenImageGenProvider
-from ...llm.image_gen_providers.config import QwenImageGenConfig
 
 if TYPE_CHECKING:
     from qqbot.handler.config.handler_config import HandlerConfig
@@ -41,131 +33,109 @@ _BUILTIN_STAGE_MODULES = (
 )
 
 
-async def create_pipeline_context(
-    config: "HandlerConfig",
-    bot=None,
-) -> PipelineContext:
-    """
-    创建 Pipeline 上下文
+async def _enable_memory(ctx: PipelineContext, settings: Settings) -> None:
+    """只在显式启用向量后才创建客户端和后台保存队列。普通聊天历史始终由 SQLite 管理。"""
+    if settings.embedding_provider == "off":
+        return
 
-    Args:
-        config: Handler 配置
-        bot: Bot 实例（用于发送消息）
-
-    Returns:
-        PipelineContext 实例
-    """
-    from qqbot.memory import (
-        MemoryConfig,
-        SessionManager,
-        ContextManager,
-        MessageStore,
-        PersonaManager,
-        LongTermMemory,
-        TokenCounter,
-        DynamicTableManager,
-    )
+    from qqbot.llm.embedding_providers import OllamaEmbeddingProvider, QwenEmbeddingProvider
+    from qqbot.llm.embedding_providers.config import OllamaEmbeddingConfig, QwenEmbeddingConfig
+    from qqbot.llm_tools.memory_tool import SaveMemoryTool, QueryMemoryTool
     from qqbot.memory_store import MemoryStore, MemoryStoreConfig
-    from qqbot.llm_tools.memory_tool import ToolManager, SaveMemoryTool, QueryMemoryTool
 
+    if settings.embedding_provider == "ollama":
+        config = OllamaEmbeddingConfig(
+            model=settings.embedding_model or "bge-m3", dimensions=settings.embedding_dimensions,
+        )
+        provider = OllamaEmbeddingProvider(config)
+    else:
+        config = QwenEmbeddingConfig(
+            model=settings.embedding_model or "text-embedding-v3", dimensions=settings.embedding_dimensions,
+            api_key=settings.dashscope_api_key.get_secret_value(),
+        )
+        provider = QwenEmbeddingProvider(config)
+
+    ctx.resources.push_async_callback(provider.close)
+    store = MemoryStore(MemoryStoreConfig(), embedding_provider=provider)
+    await store.start()
+    # 清理时顺序相反，先排空待保存的记忆，再关闭向量客户端。
+    ctx.resources.push_async_callback(store.stop)
+    ctx.memory_store = store
+    ctx.tool_manager.register(SaveMemoryTool(store))
+    ctx.tool_manager.register(QueryMemoryTool(store))
+
+
+def _register_tools(ctx: PipelineContext, settings: Settings) -> None:
+    """按各自的依赖注册工具。识图和生图必须显式提供自己的密钥，不能读取聊天客户端。"""
+    ctx.tool_manager.register(QQMusicTool())
+    if settings.tavily_api_key:
+        ctx.tool_manager.register(SearchTool(settings.tavily_api_key.get_secret_value()))
+
+    if settings.vision_model and settings.vision_api_key:
+        from qqbot.llm.vision_providers import QwenVisionProvider
+        from qqbot.llm.vision_providers.config import QwenVisionConfig
+        from qqbot.llm_tools.vision_tool import AnalyzeImageTool
+
+        vision = QwenVisionProvider(QwenVisionConfig(
+            api_key=settings.vision_api_key.get_secret_value(), model=settings.vision_model,
+        ))
+        ctx.resources.push_async_callback(vision.close)
+        ctx.tool_manager.register(AnalyzeImageTool(vision))
+
+    if settings.image_gen_model and settings.image_gen_api_key:
+        from qqbot.llm.image_gen_providers import QwenImageGenProvider
+        from qqbot.llm.image_gen_providers.config import QwenImageGenConfig
+        from qqbot.llm_tools.image_gen_tool import GenerateImageTool
+
+        image_gen = QwenImageGenProvider(QwenImageGenConfig(
+            api_key=settings.image_gen_api_key.get_secret_value(), model=settings.image_gen_model,
+        ))
+        ctx.tool_manager.register(GenerateImageTool(image_gen))
+
+
+async def create_pipeline_context(config: "HandlerConfig", bot=None) -> PipelineContext:
+    """创建进程共享的服务，聊天模型由 ProcessStage 在每次请求开始时选择。"""
+    from qqbot.memory import (
+        MemoryConfig, SessionManager, ContextManager, MessageStore,
+        PersonaManager, LongTermMemory, DynamicTableManager,
+    )
+    from qqbot.skills import SkillManager
+
+    settings = load_settings()
     memory_config = MemoryConfig()
-
     table_manager = DynamicTableManager("data/memory.db")
     message_store = MessageStore(table_manager)
-
     persona_manager = PersonaManager(table_manager, "qqbot/config/persona")
-    token_counter = TokenCounter()
-
-    # 创建llm 和 embedding provider
-    llm_manager = get_manager()
-    llm_manager.create_provider("qwen3.5-plus", QwenConfig(model="qwen3.5-plus"))
-    llm_manager.create_provider("ollama_embedding", OllamaEmbeddingConfig())
-
-    session_manager = SessionManager(
-        table_manager,
-        persona_manager,
-        message_store,
-        config=memory_config,
-        llm_provider=llm_manager.get_provider(),
-    )
-
-    context_manager = ContextManager(
-        config=memory_config,
-        llm_provider=llm_manager.get_provider(),
-    )
-
-    long_term_memory = None
-    if memory_config.long_term_memory_enabled:
-        long_term_memory = LongTermMemory(max_count=memory_config.long_term_memory_max_count)
-
-    memory_store = None
-    tool_manager = None
-
-    memory_store_config = MemoryStoreConfig(
-        enabled=True,
-        db_path="data/vector_store/memory_store.db",
-        vector_db_path="data/vector_store/memory_vectors",
-    )
-
-    if memory_store_config.enabled:
-        try:
-            embedding_provider = llm_manager.get_embedding_provider()
-
-            if embedding_provider:
-                memory_store = MemoryStore(
-                    config=memory_store_config,
-                    embedding_provider=embedding_provider,
-                )
-                await memory_store.start()
-
-                tool_manager = ToolManager()
-                tool_manager.register(SaveMemoryTool(memory_store))
-                tool_manager.register(QueryMemoryTool(memory_store))
-                tool_manager.register(SearchTool())
-                tool_manager.register(WriteFileTool())
-                tool_manager.register(QQMusicTool())
-                tool_manager.register(ReadFileTool())
-                
-                # 注册图片识别工具
-                llm_provider = llm_manager.get_provider()
-                if llm_provider and hasattr(llm_provider, 'config') and llm_provider.config.api_key:
-                    vision_config = QwenVisionConfig(api_key=llm_provider.config.api_key)
-                    vision_provider = QwenVisionProvider(vision_config)
-                    tool_manager.register(AnalyzeImageTool(vision_provider))
-                    print("[Pipeline] 图片识别工具已启用")
-
-                    # 注册图片生成工具
-                    image_gen_config = QwenImageGenConfig(api_key=llm_provider.config.api_key)
-                    image_gen_provider = QwenImageGenProvider(image_gen_config)
-                    tool_manager.register(GenerateImageTool(image_gen_provider))
-                    print("[Pipeline] 图片生成工具已启用")
-
-                print("[Pipeline] 记忆系统已启用")
-            else:
-                print("[Pipeline] Embedding Provider 未初始化，记忆系统未启用")
-        except Exception as e:
-            print(f"[Pipeline] 记忆系统初始化失败: {e}")
-
     persona_manager.load_personas_from_files()
 
-    # 创建 SkillManager
-    from qqbot.skills import SkillManager
-    skill_manager = SkillManager()
-    skill_manager.load_skills()
+    # 摘要模型显式指定但失效时停用摘要，不能悄悄改用别的服务发送历史。
+    summary = None
+    if settings.summary_model in settings.models:
+        summary = get_llm(settings.summary_model)
+    else:
+        print("[Pipeline] SUMMARY_MODEL 不可用，已停用模型摘要。")
 
-    return PipelineContext(
+    ctx = PipelineContext(
         config=config,
-        session_manager=session_manager,
-        context_manager=context_manager,
+        session_manager=SessionManager(
+            table_manager, persona_manager, message_store, config=memory_config, llm_provider=summary,
+        ),
+        context_manager=ContextManager(config=memory_config, llm_provider=summary),
         message_store=message_store,
         persona_manager=persona_manager,
-        long_term_memory=long_term_memory,
-        llm_manager=llm_manager,
-        memory_store=memory_store,
-        tool_manager=tool_manager,
-        skill_manager=skill_manager,
+        tool_manager=ToolManager(),
+        skill_manager=SkillManager(),
         bot=bot,
     )
+    if memory_config.long_term_memory_enabled:
+        ctx.long_term_memory = LongTermMemory(max_count=memory_config.long_term_memory_max_count)
+    ctx.skill_manager.load_skills()
+    _register_tools(ctx, settings)
+    try:
+        await _enable_memory(ctx, settings)
+    except Exception as exc:
+        print(f"[Pipeline] 向量记忆初始化失败（{type(exc).__name__}），其他工具仍可用。")
+    return ctx
 
 
 def load_stages() -> list[Stage]:
@@ -216,18 +186,21 @@ async def create_pipeline(
     # 加载 Stage
     stages = load_stages()
 
-    # 初始化所有 Stage
-    for stage in stages:
-        await stage.initialize(ctx)
+    # 初始化还没完成时，单例尚未创建，失败需要在此处清理已经启动的服务。
+    try:
+        for stage in stages:
+            await stage.initialize(ctx)
+    except BaseException:
+        await ctx.resources.aclose()
+        raise
 
     print(f"[Pipeline] 已加载 {len(stages)} 个 Stage")
 
-    return PipelineDispatcher(stages)
+    return PipelineDispatcher(stages, ctx)
 
 
 # 单例 Pipeline
 _pipeline: PipelineDispatcher | None = None
-_pipeline_ctx: PipelineContext | None = None
 
 
 async def get_pipeline(
@@ -244,9 +217,17 @@ async def get_pipeline(
     Returns:
         PipelineDispatcher 实例
     """
-    global _pipeline, _pipeline_ctx
+    global _pipeline
 
     if _pipeline is None:
         _pipeline = await create_pipeline(config, bot)
 
     return _pipeline
+
+
+async def close_pipeline() -> None:
+    """退出时释放当前管道的向量、视觉客户端和后台保存任务。"""
+    global _pipeline
+    pipeline, _pipeline = _pipeline, None
+    if pipeline is not None and pipeline.context is not None:
+        await pipeline.context.resources.aclose()

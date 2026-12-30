@@ -1,14 +1,16 @@
 # coding = utf8
 """
-人设命令处理模块
+会话命令处理模块
 
 处理 /人设列表 和 /切换人设 命令
 处理 /新对话、/对话列表、/切换对话 命令
+处理 /模型列表 和 /切换模型 命令
 """
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from qqbot.config.settings import load_settings
 from qqbot.memory import SessionManager, PersonaManager, PersonaScope
 
 if TYPE_CHECKING:
@@ -31,14 +33,11 @@ async def process_command(
     persona_manager: PersonaManager,
     session_manager: "SessionManager" = None,
     conversation_manager: "ConversationManager" = None,
-    llm_manager = None,
+    model_alias: str | None = None,
+    is_admin: bool = False,
 ) -> CommandResult:
     """
     检测并处理命令
-
-    [修改] 改为异步函数，支持切换人设时的压缩操作
-    [新增] 支持对话管理命令
-    [新增] 支持模型切换命令
 
     Args:
         content: 消息内容
@@ -47,14 +46,13 @@ async def process_command(
         persona_manager: 人设管理器实例
         session_manager: 会话管理器实例（可选，切换人设时需要）
         conversation_manager: 对话管理器实例（可选，对话管理时需要）
-        llm_manager: LLM管理器实例（可选，模型切换时需要）
+        model_alias: 本会话保存的模型别名，None 表示跟随默认值
+        is_admin: 群主或管理员，由事件中的群角色决定
 
     Returns:
         CommandResult 对象，包含执行结果
     """
-    if session_type == "group":
-        if "/" in content:
-            content = f"/{content.split('/')[1]}"
+    # 适配器已分离 @ 组件。只从正文开头识别命令，避免引用别人说的切换命令时误执行。
     content = content.strip()
 
     if not content.startswith("/"):
@@ -66,7 +64,6 @@ async def process_command(
 
     parts = content.split(maxsplit=2)
     command = parts[0]
-    print(content, command)
     # 处理 /人设列表 命令
     if command == "/人设列表":
         return _handle_list(session_type, session_id, persona_manager)
@@ -100,22 +97,21 @@ async def process_command(
         return _handle_switch_conversation(session_id, conv_id, conversation_manager)
 
     if command == "/模型列表":
-        return _handle_list_models(llm_manager)
+        return _handle_list_models(model_alias)
 
     if command == "/切换模型":
-        if len(parts) < 2:
-            return CommandResult(
-                is_command=True,
-                success=False,
-                message="❌ 请指定模型名称\n\n用法：/切换模型 模型名称\n💡 使用 /模型列表 查看可用模型",
-            )
-        model_name = parts[1]
-        return _handle_switch_model(model_name, llm_manager)
+        if session_type == "group" and not is_admin:
+            return CommandResult(True, False, "只有群主或管理员可以切换本群模型。")
+        if len(parts) != 2:
+            return CommandResult(True, False, "请使用 /切换模型 别名 或 /切换模型 默认。")
+        if session_manager is None:
+            return CommandResult(True, False, "会话管理器未启用。")
+        return _handle_switch_model(parts[1], session_id, session_manager)
 
     return CommandResult(
         is_command=True,
         success=False,
-        message=f"❌ 未知命令：{command}\n\n可用命令：\n/人设列表 - 查看可用人设\n/切换人设 人设名称 - 切换人设\n/新对话 - 创建新对话\n/对话列表 - 查看对话列表\n/切换对话 对话ID - 切换对话\n/模型列表 - 查看可用模型\n/切换模型 模型名称 - 切换模型",
+        message=f"❌ 未知命令：{command}\n\n可用命令：\n/人设列表 - 查看可用人设\n/切换人设 人设名称 - 切换人设\n/新对话 - 创建新对话\n/对话列表 - 查看对话列表\n/切换对话 对话ID - 切换对话\n/模型列表 - 查看可用模型\n/切换模型 别名 - 只切换当前会话\n/切换模型 默认 - 恢复默认模型",
     )
 
 
@@ -397,86 +393,36 @@ def _handle_switch_conversation(
     )
 
 
-PROVIDER_MODELS = {
-    "qwen": ["qwen-turbo", "qwen-plus", "qwen-max", "qwen-long"],
-    "ds": ["deepseek-chat", "deepseek-coder"],
-}
+def _handle_list_models(model_alias: str | None) -> CommandResult:
+    """只显示启动时通过校验的模型。显式选中默认别名与跟随默认值的含义不同。"""
+    settings = load_settings()
+    lines = ["可用聊天模型"]
+    for alias, model in settings.models.items():
+        mark = " [默认]" if alias == settings.default_model else ""
+        lines.append(f"• {alias}（{model.model}）{mark}")
+
+    if model_alias is None:
+        lines.append(f"当前跟随默认模型 {settings.default_model}")
+    elif model_alias in settings.models:
+        lines.append(f"当前会话已指定 {model_alias}")
+    else:
+        lines.append("当前会话指定的模型已失效，请重新选择。")
+    lines.append("用 /切换模型 别名 选择，或用 /切换模型 默认 恢复跟随。")
+    return CommandResult(True, True, "\n".join(lines))
 
 
-def _handle_list_models(llm_manager) -> CommandResult:
-    """
-    处理 /模型列表 命令
+def _handle_switch_model(name: str, session_id: str, session_manager: SessionManager) -> CommandResult:
+    """验证通过才写入别名。清除选择时存 NULL，下次改默认模型无需批量更新会话。"""
+    settings = load_settings()
+    if name == "默认":
+        alias = None
+        message = f"当前会话已恢复跟随默认模型 {settings.default_model}。"
+    else:
+        try:
+            alias = settings.resolve_alias(name)
+        except ValueError:
+            return CommandResult(True, False, "模型不可用，原选择未变。请用 /模型列表 查看可用别名。")
+        message = f"当前会话已切换到 {alias}。"
 
-    Args:
-        llm_manager: LLM管理器实例
-
-    Returns:
-        CommandResult 对象
-    """
-    if not llm_manager:
-        return CommandResult(
-            is_command=True,
-            success=False,
-            message="❌ LLM管理器未启用",
-        )
-
-    lines = ["📋 可用模型列表：", ""]
-
-    current_provider = llm_manager.get_provider()
-    current_model = current_provider.get_model()
-
-    for provider_name, models in PROVIDER_MODELS.items():
-        lines.append(f"【{provider_name}】")
-        for model in models:
-            mark = " [当前]" if model == current_model else ""
-            lines.append(f"  • {model}{mark}")
-        lines.append("")
-
-    lines.append(f"当前模型：{current_model}")
-    lines.append("")
-    lines.append("💡 使用 /切换模型 模型名称 切换模型")
-
-    return CommandResult(
-        is_command=True,
-        success=True,
-        message="\n".join(lines),
-    )
-
-
-def _handle_switch_model(model_name: str, llm_manager) -> CommandResult:
-    """
-    处理 /切换模型 命令
-
-    Args:
-        model_name: 模型名称
-        llm_manager: LLM管理器实例
-
-    Returns:
-        CommandResult 对象
-    """
-    if not llm_manager:
-        return CommandResult(
-            is_command=True,
-            success=False,
-            message="❌ LLM管理器未启用",
-        )
-
-    all_models = []
-    for models in PROVIDER_MODELS.values():
-        all_models.extend(models)
-
-    if model_name not in all_models:
-        return CommandResult(
-            is_command=True,
-            success=False,
-            message=f"❌ 未知模型：{model_name}\n\n💡 使用 /模型列表 查看可用模型",
-        )
-
-    provider = llm_manager.get_provider()
-    provider.set_model(model_name)
-
-    return CommandResult(
-        is_command=True,
-        success=True,
-        message=f"✅ 已切换到模型：{model_name}",
-    )
+    session_manager.set_model_alias(session_id, alias)
+    return CommandResult(True, True, message)

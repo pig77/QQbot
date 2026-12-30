@@ -12,9 +12,14 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from langchain.chat_models import BaseChatModel
+from langchain.messages import AIMessage, ToolMessage
+
+from qqbot.config.settings import load_settings
 from qqbot.handler.event.event_result import MessageEventResult
 from qqbot.handler.persona_commands import process_command
 from qqbot.handler.pipeline.stage import Stage
+from qqbot.llm.factory import get_llm
 from qqbot.llm_tools.entities import SearchResult
 from qqbot.llm_tools.tools_config import ToolsConfig
 from qqbot.platform.schemas.components import Music, Plain
@@ -52,7 +57,6 @@ class ProcessStage(Stage):
         self.message_store = ctx.message_store
         self.persona_manager = ctx.persona_manager
         self.long_term_memory = ctx.long_term_memory
-        self.llm_manager = ctx.llm_manager
         self.memory_store = ctx.memory_store
         self.tool_manager = ctx.tool_manager
         self.skill_manager = ctx.skill_manager
@@ -89,25 +93,33 @@ class ProcessStage(Stage):
         if not event.is_wake:
             return
 
-        # 1. 处理命令
+        # 1. 首条消息也可能是切换命令。先创建会话，保证偏好能写入对应的行。
+        if event.is_group:
+            conv = self.session_manager.get_or_create_group_session(event.group_id, event.sender_id)
+        else:
+            conv = self.session_manager.get_or_create_private_session(event.sender_id)
+
         command_result = await process_command(
             content=event.message_str,
-            session_type="group" if event.is_group else "private",
-            session_id=event.session_id,
+            session_type=conv.session_type,
+            session_id=conv.session_id,
             persona_manager=self.persona_manager,
             session_manager=self.session_manager,
-            llm_manager=self.llm_manager,
+            model_alias=conv.model_alias,
+            is_admin=event.is_admin,
         )
         if command_result.is_command:
             event.set_result(MessageEventResult().message(command_result.message))
             yield
             return
 
-        # 2. 获取或创建会话
-        if event.is_group:
-            conv = self.session_manager.get_or_create_group_session(event.group_id, event.sender_id)
-        else:
-            conv = self.session_manager.get_or_create_private_session(event.sender_id)
+        # 2. 先处理命令，保证旧别名失效后仍能自助恢复。不能把原会话发往其他服务。
+        if conv.model_alias is not None and conv.model_alias not in load_settings().models:
+            event.set_result("当前会话的模型已失效，请用 /模型列表 重新选择，或用 /切换模型 默认 恢复。")
+            yield
+            return
+        # 每轮只选一次模型。工具返回后即使会话改了别名，也继续用本轮的模型。
+        llm = get_llm(conv.model_alias)
 
         # 3. 加载历史消息
         conv = self.session_manager.load_messages(conv)
@@ -162,17 +174,12 @@ class ProcessStage(Stage):
                 # f"[构建WorkingMemory] working_memory={working_memory}"
             )
 
-        # 注入长期记忆（简单缓存）
-        # if self.long_term_memory and event.is_group:
-        #     long_term_context = self.long_term_memory.get_context(event.session_id)
-        #     if long_term_context:
-        #         working_memory.system_prompt += f"\n\n【群聊背景】以下是群里最近的对话记录：\n{long_term_context}\n"
-
         messages = working_memory.to_llm_messages()
 
         # 7. 调用 LLM（根据配置选择流式或普通输出）
         reply = await self._get_llm_response(
             messages,
+            llm=llm,
             session_id=event.session_id,
             sender_id=event.sender_id,
         )
@@ -269,31 +276,22 @@ class ProcessStage(Stage):
 
     async def _get_llm_response(
         self,
-        messages: list[dict],
+        messages: list[dict | AIMessage | ToolMessage],
         *,
+        llm: BaseChatModel,
         session_id: str,
         sender_id: str,
     ) -> _LLMReply:
         """生成单条消息的回复，连同该次工具调用产生的卡片和搜索来源。"""
-        provider = self.llm_manager.get_provider()
-        debug = self.ctx.config.debug_mode
-
-        tools = None
-        if self.tool_manager and self.tool_manager.has_tools():
-            tools = self.tool_manager.get_openai_tools()
-            if debug:
-                print(f"[DEBUG] 可用工具: {[t['function']['name'] for t in tools]}")
-        else:
-            if debug:
-                print("[DEBUG] 没有可用工具")
-
+        # 分段模式只生成正文，分句发送由后续阶段负责。
         if self.ctx.config.segmented_output:
-            full_content = ""
-            async for chunk in provider.chat_stream(messages=messages):
-                if chunk.content:
-                    full_content += chunk.content
-            return _LLMReply(content=full_content, is_streaming=True)
+            parts = [chunk.text async for chunk in llm.astream(messages)]
+            return _LLMReply(content="".join(parts), is_streaming=True)
 
+        # bind_tools 返回本轮专用的调用对象，工厂缓存的模型仍可供其他会话和摘要复用。
+        tools = self.tool_manager.get_openai_tools() if self.tool_manager else []
+        model_with_tools = llm.bind_tools(tools, tool_choice="auto") if tools else llm
+        debug = self.ctx.config.debug_mode
         tool_context: dict[str, str | bool] = {"_session_id": session_id}
         if self.memory_store and getattr(self.memory_store.config, "enable_group_user_distinction", False):
             tool_context["_user_id"] = sender_id
@@ -303,33 +301,29 @@ class ProcessStage(Stage):
         music_cards: list[str] = []
         sources: list[SearchResult] = []
 
-        response = await provider.chat(messages=messages, tools=tools)
-
-        if debug and response.has_tool_calls():
-            print(f"[DEBUG] LLM 调用工具: {[tc.function['name'] for tc in response.tool_calls]}")
-
         max_tool_iterations = 5
-        iteration = 0
+        # 最多执行五轮工具。达到上限后撤下工具，让同一个模型根据已有结果收尾。
+        for iteration in range(max_tool_iterations + 1):
+            model = llm if iteration == max_tool_iterations else model_with_tools
+            response = await model.ainvoke(messages)
+            if response.invalid_tool_calls:
+                raise ValueError("模型返回了无法解析的工具调用")
+            if not response.tool_calls or iteration == max_tool_iterations:
+                break
 
-        while response.has_tool_calls() and iteration < max_tool_iterations:
-            iteration += 1
+            # 执行前检查整批调用，避免前一个工具已执行，后一个才发现参数不完整。
+            if any(
+                not call["id"] or not call["name"] or not isinstance(call["args"], dict)
+                for call in response.tool_calls
+            ):
+                raise ValueError("工具调用缺少 ID、名称或有效参数")
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": response.content,
-                    "tool_calls": [tc.to_dict() for tc in response.tool_calls],
-                }
-            )
-
+            # 保留模型的原始回复，按调用 ID 配对结果。args 已经是字典，可以直接交给工具。
+            messages.append(response)
             for tool_call in response.tool_calls:
-                arguments = json.loads(tool_call.function["arguments"])
-                if debug:
-                    print(f"[arguments]: {arguments}")
-
                 result_text, search_sources = await self.tool_manager.execute_tool(
-                    name=tool_call.function["name"],
-                    arguments=arguments,
+                    name=tool_call["name"],
+                    arguments=tool_call["args"],
                     context=tool_context,
                 )
 
@@ -340,9 +334,6 @@ class ProcessStage(Stage):
                             f"[DEBUG] 收集到 {len(search_sources)} 个搜索来源，当前共 {len(sources)} 个"
                         )
 
-                if debug:
-                    print(f"[DEBUG] 工具 {tool_call.function['name']} 返回: {result_text[:-1]}...")
-
                 clean_result, card_json = self._extract_music_card(result_text)
 
                 if card_json:
@@ -351,19 +342,11 @@ class ProcessStage(Stage):
                     if debug:
                         print(f"[DEBUG] 提取到音乐卡片，当前回复共 {len(music_cards)} 张卡片")
 
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": result_text,
-                    }
-                )
-
-            response = await provider.chat(messages=messages, tools=tools)
+                messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
 
         return _LLMReply(
-            content=response.content,
-            token_usage=response.usage.total_tokens if response.usage else 0,
+            content=response.text,
+            token_usage=response.usage_metadata["total_tokens"] if response.usage_metadata else 0,
             music_cards=music_cards,
             search_sources=sources,
         )

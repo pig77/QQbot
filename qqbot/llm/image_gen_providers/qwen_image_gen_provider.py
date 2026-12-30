@@ -23,15 +23,8 @@ import aiohttp
 
 from .base_image_gen import BaseImageGenProvider, ImageGenResponse
 from .config.qwen_image_gen_config import QwenImageGenConfig
-from .. import register_provider
 
 
-@register_provider(
-    name="wan2.7-i2v",
-    description="阿里云 wan2.7-image",
-    default_model="wan2.7-image",
-    base_url="https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-)
 class QwenImageGenProvider(BaseImageGenProvider):
     """
     通义万相图片生成 Provider

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -14,7 +14,7 @@ class QwenVisionConfig:
         timeout: 请求超时时间（秒）
     """
     
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     model: str = "qwen-vl-plus"
     base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     max_tokens: int = 2000
@@ -22,7 +22,6 @@ class QwenVisionConfig:
     
     def to_dict(self) -> dict:
         return {
-            "api_key": self.api_key,
             "model": self.model,
             "base_url": self.base_url,
             "max_tokens": self.max_tokens,

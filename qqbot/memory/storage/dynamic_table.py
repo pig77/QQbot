@@ -85,6 +85,7 @@ class DynamicTableManager(BaseDatabase):
                     group_id TEXT,
                     user_id TEXT,
                     persona_id INTEGER,
+                    model_alias TEXT,
                     summary TEXT,
                     message_count INTEGER DEFAULT 0,
                     created_at INTEGER,
@@ -118,6 +119,10 @@ class DynamicTableManager(BaseDatabase):
 
             self._load_existing_group_tables(conn)
             self._migrate_add_persona_id(conn)
+            # 旧会话保留 NULL，重启后仍跟随默认模型，不把当时的默认值固化到库里。
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+            if "model_alias" not in columns:
+                conn.execute("ALTER TABLE conversations ADD COLUMN model_alias TEXT")
 
     def _migrate_add_persona_id(self, conn):
         """为消息表添加 persona_id 列"""

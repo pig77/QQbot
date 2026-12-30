@@ -13,8 +13,9 @@ class SearchTool(BaseTool):
     llm联网查询工具
     """
 
-    def __init__(self):
-        pass
+    def __init__(self, api_key: str | None = None):
+        # 管道传入启动时校验过的凭据，单独使用工具时兼容原有读取方式。
+        self._api_key = ToolsConfig().tavily_api_key if api_key is None else api_key
 
     @property
     def definition(self) -> ToolDefinition:
@@ -46,7 +47,6 @@ class SearchTool(BaseTool):
     async def execute(self, **kwargs) -> ToolResult:
         """执行联网搜索并返回结构化结果"""
 
-        tavily = TavilyClient(api_key=ToolsConfig().tavily_api_key)
         query = kwargs.get("query")
         search_depth = kwargs.get("search_depth", "basic")
 
@@ -54,7 +54,7 @@ class SearchTool(BaseTool):
             return ToolResult(text="错误：搜索关键词不能为空。")
 
         try:
-            tavily = TavilyClient(api_key=ToolsConfig().tavily_api_key)
+            tavily = TavilyClient(api_key=self._api_key)
 
             loop = asyncio.get_running_loop()
             search_result = await loop.run_in_executor(

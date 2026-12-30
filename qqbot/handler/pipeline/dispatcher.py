@@ -26,12 +26,14 @@ class PipelineDispatcher:
         await dispatcher.dispatch(event)
     """
     
-    def __init__(self, stages: list[Stage]):
+    def __init__(self, stages: list[Stage], context: "PipelineContext | None" = None):
         """
         Args:
             stages: Stage 列表，按顺序执行
+            context: 创建这些节点时使用的上下文，退出时用于释放共享资源
         """
         self.stages = stages
+        self.context = context
     
     async def dispatch(self, event: "QqMessageEvent") -> None:
         """

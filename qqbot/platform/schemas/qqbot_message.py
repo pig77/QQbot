@@ -12,6 +12,7 @@ class MessageMember:
 
     user_id: str  # 发送者id
     nickname: str | None = None
+    role: str = "member"  # 群角色缺失时只能使用普通成员权限
 
 
 @dataclass

@@ -266,21 +266,24 @@ class FaissVectorDB:
 
         return self._batch_insert_vectors(embeddings)
 
-    def _insert_vector(self, embedding: List[float]) -> int:
+    def _insert_vector(self, embedding: List[float], vector_id: int | None = None) -> int:
         """
         插入单个向量到索引（内部方法）
 
         Args:
             embedding: 向量数据
+            vector_id: 记忆库传入 SQLite 主键，普通向量调用省略时自动编号
 
         Returns:
             int: 分配的向量 ID
         """
-        vector_id = self._next_id
-        self._next_id += 1
+        if vector_id is None:
+            vector_id = self._next_id
 
         # 转换为 numpy 数组
         vector = np.array([embedding], dtype=np.float32)
+        if vector.shape != (1, self.config.dimension) or not np.isfinite(vector).all():
+            raise ValueError("向量维度或数值异常，请检查向量模型配置")
 
         # 归一化（如果配置要求）
         if self.config.normalize:
@@ -288,6 +291,7 @@ class FaissVectorDB:
 
         # 添加到索引
         self.index.add_with_ids(vector, np.array([vector_id], dtype=np.int64))
+        self._next_id = max(self._next_id, vector_id + 1)
 
         # 自动保存（如果配置要求）
         if self.config.auto_save:
@@ -415,6 +419,19 @@ class FaissVectorDB:
 
         return results
 
+    def record_ids(self) -> set[int]:
+        """读取索引的实际 ID。只比较条数会漏掉删一条、又新增一条的情况。"""
+        return set(faiss.vector_to_array(self.index.id_map).tolist())
+
+    async def add_record(self, record_id: int, text: str) -> None:
+        """记忆索引沿用 SQLite 主键，重建或切换向量模型后仍能找到同一条原文。"""
+        vector = await self.embedding_provider.embed(text)
+        self._insert_vector(vector, record_id)
+
+    def remove_records(self, ids: set[int]) -> None:
+        """只删除指定主键的向量，不重新编号其他记录。"""
+        self.index.remove_ids(np.array(list(ids), dtype=np.int64))
+
     def save(self) -> None:
         """
         保存索引到磁盘
@@ -422,8 +439,14 @@ class FaissVectorDB:
         保存为 {db_path}.index 文件。
         建议在大量插入后手动调用，或启用 auto_save 配置。
         """
-        index_path = f"{self.config.db_path}.index"
-        faiss.write_index(self.index, index_path)
+        # 临时文件和目标文件在同一目录，写入中断时保留上一次可用的索引。
+        index_path = Path(f"{self.config.db_path}.index")
+        temp = index_path.with_suffix(".index.tmp")
+        try:
+            faiss.write_index(self.index, str(temp))
+            temp.replace(index_path)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def load(self) -> bool:
         """
@@ -440,9 +463,15 @@ class FaissVectorDB:
             return False
 
         try:
-            self.index = faiss.read_index(index_path)
-            # 恢复向量 ID 计数器
-            self._next_id = self.index.ntotal
+            index = faiss.read_index(index_path)
+            if index.d != self.config.dimension or not hasattr(index, "id_map"):
+                return False
+            ids = faiss.vector_to_array(index.id_map)
+            if len(set(ids.tolist())) != index.ntotal:
+                return False
+            self.index = index
+            # 删除会留下 ID 空洞，按总数分配可能覆盖已有的 ID。
+            self._next_id = int(ids.max()) + 1 if len(ids) else 0
             return True
         except Exception:
             return False

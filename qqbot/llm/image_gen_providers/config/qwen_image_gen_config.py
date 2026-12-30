@@ -1,5 +1,4 @@
-import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -15,19 +14,14 @@ class QwenImageGenConfig:
         timeout: 请求超时时间（秒）
     """
 
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     model: str = "wan2.7-image"
     base_url: str = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
     size: str = "1024*1024"
     timeout: int = 120
 
-    # 如果未提供 api_key，从环境变量获取
-    if api_key is None:
-        api_key = os.environ.get("DASHSCOPE_API_KEY", "")
-
     def to_dict(self) -> dict:
         return {
-            "api_key": self.api_key,
             "model": self.model,
             "base_url": self.base_url,
             "size": self.size,

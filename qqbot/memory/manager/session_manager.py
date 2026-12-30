@@ -145,6 +145,7 @@ class SessionManager:
             session_type=row["session_type"],
             group_id=row["group_id"] or "",
             user_id=row["user_id"] or "",
+            model_alias=row["model_alias"],
             persona_id=persona_id,
             system_prompt=system_prompt,
             summary=(
@@ -158,6 +159,13 @@ class SessionManager:
         )
 
         return conv
+
+    def set_model_alias(self, session_id: str, alias: str | None) -> None:
+        """只更新已创建的当前会话。传入 None 恢复跟随启动配置，不影响人设和历史。"""
+        self.table_manager.execute(
+            "UPDATE conversations SET model_alias = ?, updated_at = ? WHERE session_id = ?",
+            (alias, int(time.time()), session_id),
+        )
 
     def load_messages(
         self,

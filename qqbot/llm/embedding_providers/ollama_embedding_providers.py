@@ -14,15 +14,8 @@ from __future__ import annotations
 from openai import AsyncOpenAI
 
 from qqbot.llm.embedding_providers.base_embedding import BaseEmbeddingProvider
-from ..register import register_provider
 
 
-@register_provider(
-    name="ollama_embedding",
-    description="本地 Ollama Embedding 模块",
-    default_model="bge-m3",
-    base_url="http://localhost:11434/v1",
-)
 class OllamaEmbeddingProvider(BaseEmbeddingProvider):
     """
     Ollama Embedding Provider

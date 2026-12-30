@@ -122,6 +122,8 @@ class AiocqhttpAdapter(MessageQueue):
         qbm.sender = MessageMember(
             user_id=str(event.sender.get("user_id")),
             nickname=str(event.sender.get("nickname", "N/A")),
+            # 仅取 OneBot 发送者字段，正文和昵称中的自称不参与授权。
+            role=event.sender.get("role") or "member",
         )
         # 群组消息
         if event.message_type == "group":

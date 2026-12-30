@@ -5,6 +5,7 @@ Pipeline 上下文
 包含 Pipeline 运行时需要的所有资源和配置。
 """
 
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
         LongTermMemory,
     )
     from qqbot.memory_store import MemoryStore
-    from qqbot.llm_tools.memory_tool import ToolManager
+    from qqbot.llm_tools.manager import ToolManager
     from qqbot.skills import SkillManager
 
 
@@ -46,11 +47,10 @@ class PipelineContext:
     tool_manager: "ToolManager" = None
     skill_manager: "SkillManager" = None
 
-    llm_manager: Any = None
-
     shared_data: dict[str, Any] = field(default_factory=dict)
 
     bot: Any = None
+    resources: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
     def get_shared(self, key: str, default: Any = None) -> Any:
         """获取共享数据"""

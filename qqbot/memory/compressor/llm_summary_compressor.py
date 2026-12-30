@@ -5,7 +5,9 @@ LLM 摘要压缩器
 使用 LLM 生成历史对话摘要，保留关键信息。
 """
 
-from typing import List, Optional
+from typing import List
+
+from langchain.chat_models import BaseChatModel
 
 from qqbot.memory.entities import MessageRecord, CompressionResult
 from qqbot.memory.counter import TokenCounter
@@ -22,13 +24,13 @@ class LLMSummaryCompressor(BaseCompressor):
     智能但消耗 LLM 资源。
     """
 
-    def __init__(self, llm_provider, config: MemoryConfig = None):
+    def __init__(self, llm_provider: BaseChatModel, config: MemoryConfig = None):
         """
         Args:
-            llm_provider: LLM Provider 实例
+            llm_provider: 启动时选定的摘要模型，不跟随单个会话切换
             config: 记忆配置
         """
-        self.llm_provider = llm_provider
+        self.model = llm_provider
         self.token_counter = TokenCounter()
         self.config = config or MemoryConfig()
 
@@ -58,15 +60,17 @@ class LLMSummaryCompressor(BaseCompressor):
         conversation_text = self._format_conversation(messages, summary, switch_prompt)
 
         try:
-            response = await self.llm_provider.chat(
-                prompt=self.config.compress_prompt.format(conversation=conversation_text),
-                system_prompt=self.config.compress_system_prompt,
-            )
-            new_summary = response.content
+            # 摘要只传系统提示和待压缩的对话，不绑定聊天工具。
+            prompt = self.config.compress_prompt.format(conversation=conversation_text)
+            response = await self.model.ainvoke([
+                ("system", self.config.compress_system_prompt),
+                ("human", prompt),
+            ])
+            new_summary = response.text
             tokens_saved = target_tokens - sum(m.token_count for m in messages)
             # 部分模型只返回摘要正文，缺少用量统计不影响本次压缩结果。
-            if response.usage is not None:
-                print(f"[压缩] 摘要输出 token 数：{response.usage.completion_tokens}")
+            if response.usage_metadata:
+                print(f"[压缩] 摘要输出 token 数：{response.usage_metadata['output_tokens']}")
         except Exception as e:
             print(f"[压缩] LLM 摘要失败: {e}")
             return CompressionResult(

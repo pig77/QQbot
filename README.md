@@ -23,7 +23,7 @@
 
 ### 核心功能
 
-- **多 LLM 提供者支持** - 支持 Qwen、Ollama、DeepSeek 等多种 LLM 提供者
+- **按会话选择模型** - 通过 LangChain 调用千问、DeepSeek 等聊天模型，私聊和群聊可以分别指定模型
 - **工具系统** - OpenAI Function Calling 格式的工具调用
 - **记忆系统** - 完整的会话管理、上下文压缩、长期记忆支持
 - **技能系统** - 基于 Markdown 的技能定义，支持动态加载
@@ -55,8 +55,8 @@
 | **share_qq_music** | QQ 音乐分享工具，支持歌名/歌手搜索，随机推荐模式，返回音乐卡片格式 |
 | **save_memory** | 记忆保存工具，保存用户信息、情感事件、互动偏好、知识兴趣等 |
 | **query_memory** | 记忆查询工具，从长期记忆库中查询相关记忆 |
-| **read_project_file** | 项目文件读取工具，支持列出目录结构、分页读取文件内容 |
-| **write_persona_file** | 人设文件写入工具，创建新的人设配置文件 |
+| **read_project_file** | 项目文件读取，当前聊天入口暂时停用 |
+| **write_persona_file** | 写入人设文件，当前聊天入口暂时停用 |
 | **generate_image** | 图片生成工具，调用通义千问图片生成 API |
 | **vision_analyze** | 图片识别工具，识别图片内容并返回描述 |
 
@@ -127,16 +127,16 @@ description: 技能描述
 | `/新对话` | 创建新对话 |
 | `/对话列表` | 查看对话列表 |
 | `/切换对话 对话ID` | 切换到指定对话 |
-| `/模型列表` | 查看可用模型列表 |
-| `/切换模型 模型名称` | 切换 LLM 模型 |
+| `/模型列表` | 查看配置有效的模型别名、默认值和本会话选择 |
+| `/切换模型 ds` | 只为当前会话指定聊天模型。群聊限群主或管理员操作 |
+| `/切换模型 默认` | 清除当前会话的选择，恢复跟随全局默认模型 |
 
 ### LLM 提供者
 
 | 提供者 | 支持模型 | 说明 |
 |--------|----------|------|
-| **Qwen** | qwen-turbo、qwen-plus、qwen-max、qwen-long | 通义千问，推荐使用 |
-| **DeepSeek** | deepseek-chat、deepseek-coder | DeepSeek 模型 |
-| **Ollama** | 本地部署模型 | 需要本地运行 Ollama 服务 |
+| **OpenAI 兼容接口** | 由 `MODELS__QWEN__MODEL` 指定 | 示例别名 `qwen` |
+| **DeepSeek** | 由 `MODELS__DS__MODEL` 指定 | 示例别名 `ds` |
 
 ### Embedding 提供者
 
@@ -176,7 +176,7 @@ QQbot/
 │   ├── llm/                    # LLM 模块
 │   │   ├── embedding_providers/   # 嵌入提供者
 │   │   ├── image_gen_providers/   # 图片生成提供者
-│   │   ├── providers/             # LLM 提供者
+│   │   ├── factory.py             # 按别名创建和复用 LangChain 聊天模型
 │   │   └── vision_providers/      # 图片识别提供者
 │   ├── llm_tools/              # 工具系统
 │   │   ├── image_gen_tool/     # 图片生成工具
@@ -229,17 +229,13 @@ QQbot/
 
 ### 配置环境变量
 
-项目通过环境变量读取 API Key，创建 `.env` 文件或设置环境变量：
+首次使用时复制 [.env.example](.env.example) 为项目根目录的 `.env`，已有配置请只补缺少的字段。系统环境变量优先。保留示例里的服务类型和密钥变量名，填好所用模型的地址、模型 ID 和密钥。
 
 ```bash
-# 必填：通义千问 API Key（用于 LLM、Embedding、图片生成、Vision）
-DASHSCOPE_API_KEY=your_dashscope_api_key
-
-# 可选：DeepSeek API Key（使用 DeepSeek 模型时需要）
-DEEPSEEK_API_KEY=your_deepseek_api_key
-
-# 可选：Tavily API Key（使用联网搜索工具时需要）
-TAVILY_API_KEY=your_tavily_api_key
+# 只使用 DeepSeek 时，在示例配置里设置以下字段。真实密钥只填在 DEEPSEEK_API_KEY。
+DEFAULT_MODEL=ds
+DEEPSEEK_API_KEY=
+MODELS__DS__API_KEY_ENV=DEEPSEEK_API_KEY
 ```
 
 ### 安装依赖
@@ -290,25 +286,18 @@ QQbot 使用反向 WebSocket 模式，NapCat 主动连接 QQbot 的 6199 端口�
 
 ### LLM 模型配置
 
-在 `qqbot/llm/providers/config/` 目录下修改各提供者的配置：
+启动前可运行 `python -m qqbot.config.settings` 检查配置。该命令只做本地校验，不验证账号额度、模型权限或网络连通性。
 
-| 文件 | 配置项 |
-|------|--------|
-| `qwen_config.py` | 通义千问模型、温度、max_tokens 等 |
-| `ds_config.py` | DeepSeek 模型配置 |
-| `ollama_config.py` | 本地 Ollama 模型配置 |
+每次聊天优先使用会话保存的模型别名。没有指定时读取 `DEFAULT_MODEL`，省略该项时默认用 `qwen`。显式选择 `qwen` 和选择“默认”有区别。例如私聊指定 `ds`，群聊跟随默认值。把默认值从 `qwen` 改为 `ds` 再改回，每次重启后群聊跟着变化，私聊一直用 `ds`。
 
-**切换模型示例**（修改 `qwen_config.py`）：
+| 配置项 | 用途 |
+| --- | --- |
+| `SUMMARY_MODEL` | 单独指定摘要别名，留空使用启动时的默认模型。显式指定的别名失效时停用模型摘要 |
+| `EMBEDDING_PROVIDER` | 默认 `off`，聊天历史仍保存在 SQLite。选 `ollama` 使用本地向量，选 `qwen` 会使用 `DASHSCOPE_API_KEY` 将记忆原文发往云端 |
+| `EMBEDDING_MODEL`、`EMBEDDING_DIMENSIONS` | 切换后首次存取该会话的向量记忆时按 SQLite 原文重建索引，旧版本保留供切回时核对 |
+| `VISION_MODEL`、`VISION_API_KEY` | 识图模型和专用密钥，缺密钥时关闭 |
+| `IMAGE_GEN_MODEL`、`IMAGE_GEN_API_KEY` | 生图模型和专用密钥，缺密钥时关闭。开启后可能产生费用 |
 
-```python
-class QwenConfig(LLMConfig):
-    def __init__(
-        self,
-        model: str = "qwen-max",  # 修改为 qwen-max
-        temperature: float = 0.7,  # 调整温度
-        ...
-    ):
-```
 
 ### 人设配置
 
@@ -354,14 +343,7 @@ persona/
 
 ### 工具配置
 
-在 `qqbot/llm_tools/tools_config.py` 中配置 Tavily 搜索：
-
-```python
-@dataclass
-class ToolsConfig:
-    tavily_api_key = os.environ.get("TAVILY_API_KEY", "")
-    show_search_sources: bool = True  # 是否显示搜索来源
-```
+在 `.env` 中填写 `TAVILY_API_KEY` 后重启即可启用搜索。点歌与搜索均不依赖向量服务。当前聊天入口不注册项目文件读取和人设文件写入工具。
 
 ---
 
@@ -425,8 +407,8 @@ description: 技能描述
 | 依赖 | 用途 |
 |------|------|
 | `aiocqhttp` | QQ 协议适配 |
-| `openai` | OpenAI API 客户端 |
-| `langchain` | LangChain 框架 |
+| `openai` | 向量与识图服务使用的客户端 |
+| `langchain`、`langchain-openai`、`langchain-deepseek` | 聊天、工具调用和摘要 |
 | `faiss-cpu` | 向量检索 |
 | `sqlmodel` | 数据库 ORM |
 | `tiktoken` | Token 计数 |
@@ -455,11 +437,11 @@ class MyStage(Stage):
         yield  # 继续传播
 ```
 
-### 添加新的 LLM 提供者
+### 添加聊天模型
 
-1. 继承 `BaseProvider` 基类
-2. 实现必要的方法
-3. 在 `qqbot/llm/register.py` 中注册
+1. 对于已支持的接口，复制 [.env.example](.env.example) 中一组 `MODELS__别名__字段` 配置到本机 `.env`，统一替换别名。例如将 `MODELS__DS__` 换为 `MODELS__PRO__`。
+2. 填写账号可用的模型 ID 和地址。`API_KEY_ENV` 填已有密钥的变量名，同一服务的不同模型可以共用密钥。
+3. 重启后用 `/模型列表` 检查别名，再用 `/切换模型 pro` 测试当前会话。[模型工厂](qqbot/llm/factory.py) 按别名复用客户端，聊天和摘要各自选择模型。
 
 ### 添加新的工具
 
@@ -503,8 +485,8 @@ description: 技能描述
 
 ### 3. 模型切换无效
 
-- 确认模型名称正确（使用 `/模型列表` 查看）
-- 检查对应的 API Key 是否配置
+- 用 `/模型列表` 确认别名可用，群内切换需要群主或管理员身份。修改配置后需要重启。
+- 会话指定的别名失效时，重新选择或使用 `/切换模型 默认`。机器人不会自动把请求转发给其他服务。
 
 ### 4. 记忆不保存
 
@@ -521,10 +503,10 @@ description: 技能描述
 ```
 data/
 ├── memory.db              # 记忆数据库
-├── memory_store.db        # 记忆存储数据库
-└── vector_store/          # 向量索引
+└── vector_store/          # 启用向量记忆后创建
+    ├── memory_store.db    # 可用于重建索引的记忆原文
     └── memory_vectors/
-        ├── {session_id}.index
+        ├── {session_id}.v1-{服务}-{模型}-{维度}.index
         └── ...
 ```
 

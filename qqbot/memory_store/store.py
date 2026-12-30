@@ -46,10 +46,12 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict
+from urllib.parse import quote
 
 from .config import MemoryStoreConfig
 from .entities import MemoryRecord, MemoryType, MemorySearchResult
@@ -128,6 +130,7 @@ class MemoryStore:
         
         # 会话向量索引缓存 {session_id: FaissVectorDB}
         self._vector_dbs: Dict = {}
+        self._index_locks = defaultdict(asyncio.Lock)
         
         # 初始化基础表
         self._init_base_tables()
@@ -282,41 +285,72 @@ class MemoryStore:
         
         return table_name
 
-    async def _get_vector_db(self, session_id: str):
-        """
-        获取或创建会话的向量索引
-        
-        每个会话有独立的 Faiss 向量索引，首次访问时创建。
-        
-        Args:
-            session_id: 会话ID
-            
-        Returns:
-            FaissVectorDB: 向量数据库实例，如果 embedding_provider 未配置则返回 None
-        """
+    def _index_changes(self, table: str, existing: set[int]) -> tuple[set[int], dict[int, str]]:
+        """SQLite 为准。首次重建顺序读取原文，增量更新时只读缺少向量的行。"""
+        with self._get_connection() as conn:
+            if not existing:
+                records = dict(conn.execute(f"SELECT id, content FROM {table} ORDER BY id"))
+                return set(records), records
+
+            ids = {row[0] for row in conn.execute(f"SELECT id FROM {table}")}
+            records = {}
+            for key in sorted(ids - existing):
+                row = conn.execute(f"SELECT content FROM {table} WHERE id = ?", (key,)).fetchone()
+                if row:
+                    records[key] = row["content"]
+            return ids, records
+
+    async def _get_vector_db(self, session_id: str, *, refresh: bool = False):
+        """懒加载本会话索引。模型变更后用 SQLite 原文重建，旧文件保留供切回时核对。"""
         if not self.embedding_provider:
             return None
-        
-        if session_id in self._vector_dbs:
-            return self._vector_dbs[session_id]
-        
-        # 创建新的向量索引
+        table = self._get_table_name(session_id)
+        if table not in self._existing_tables:
+            return None
+
         from qqbot.vector_db import FaissVectorDB
         from qqbot.vector_db.config import VectorDBConfig
-        
-        vector_path = self._get_vector_index_path(session_id)
-        
-        vector_db = FaissVectorDB(
-            config=VectorDBConfig(
-                db_path=vector_path,
-                dimension=self.embedding_provider.config.dimensions,
-                auto_save=self.config.auto_save,
-            ),
-            embedding_provider=self.embedding_provider,
-        )
-        
-        self._vector_dbs[session_id] = vector_db
-        return vector_db
+
+        # 同维度的不同模型也不能混用。版本、服务、模型和维度共同标识索引。
+        provider = self.embedding_provider
+        config = provider.config
+        model = quote(config.model, safe="")
+        path = f"{self._get_vector_index_path(session_id)}.v1-{type(provider).__name__}-{model}-{config.dimensions}"
+        lock = self._index_locks[session_id]
+        async with lock:
+            db = self._vector_dbs.get(session_id)
+            if db is None or db.config.db_path != path:
+                db = FaissVectorDB(VectorDBConfig(db_path=path, dimension=config.dimensions), provider)
+            elif not refresh:
+                return db
+
+            # 连续新增时复用内存索引。更新期间暂时移出缓存，失败时下次从磁盘恢复。
+            self._vector_dbs.pop(session_id, None)
+            changed = False
+            while self._index_locks.get(session_id) is lock:
+                existing = db.record_ids()
+                ids, records = self._index_changes(table, existing)
+                removed = existing - ids
+                if removed:
+                    db.remove_records(removed)
+                for key, text in records.items():
+                    await db.add_record(key, text)
+                    # 等待向量服务时会话可能被清空，停止处理后续原文，禁止写回旧索引。
+                    if self._index_locks.get(session_id) is not lock:
+                        return None
+                changed = changed or bool(removed or records)
+
+                with self._get_connection() as conn:
+                    current = {row[0] for row in conn.execute(f"SELECT id FROM {table}")}
+                    if current != ids:
+                        continue  # 等待时有增删，先核对新增的差异。
+                    if changed and self.config.auto_save:
+                        db.save()
+                    conn.execute(f"UPDATE {table} SET vector_id = id WHERE vector_id IS NOT id")
+                    conn.execute("UPDATE sessions SET vector_index_path = ? WHERE session_id = ?", (path, session_id))
+                self._vector_dbs[session_id] = db
+                return db
+            return None
 
     async def start(self):
         """
@@ -384,12 +418,6 @@ class MemoryStore:
         # 确保表存在
         table_name = self.ensure_session_table(session_id)
         
-        # 插入向量
-        vector_id = None
-        vector_db = await self._get_vector_db(session_id)
-        if vector_db:
-            vector_id = await vector_db.insert(text=content)
-        
         # 序列化 JSON 字段
         key_value_json = json.dumps(key_value, ensure_ascii=False) if key_value else None
         metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
@@ -399,12 +427,15 @@ class MemoryStore:
             cursor = conn.execute(
                 f"""
                 INSERT INTO {table_name}
-                (memory_type, content, key_value, importance, user_id, metadata, vector_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (memory_type, content, key_value, importance, user_id, metadata, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (memory_type.value, content, key_value_json, importance, user_id, metadata_json, vector_id, now, now),
+                (memory_type.value, content, key_value_json, importance, user_id, metadata_json, now, now),
             )
             record_id = cursor.lastrowid
+            vector_id = record_id if self.embedding_provider else None
+            if vector_id is not None:
+                conn.execute(f"UPDATE {table_name} SET vector_id = id WHERE id = ?", (record_id,))
             
             # 更新会话统计
             conn.execute("""
@@ -412,6 +443,13 @@ class MemoryStore:
                 WHERE session_id = ?
             """, (session_id,))
         
+        # 先提交原文再更新索引。向量服务失败不丢记录，下次查询会从 SQLite 补齐。
+        if self.embedding_provider:
+            try:
+                await self._get_vector_db(session_id, refresh=True)
+            except Exception as exc:
+                print(f"[MemoryStore] 原文已保存，索引待重试（{type(exc).__name__}）")
+
         return MemoryRecord(
             id=record_id,
             session_id=session_id,
@@ -547,15 +585,17 @@ class MemoryStore:
         
         # 向量搜索
         results = await vector_db.search(query, top_k=top_k * 2)
+        if self._vector_dbs.get(session_id) is not vector_db:
+            return []  # 检索期间会话已清空或索引已替换，旧 ID 不能用于查新表。
         
         table_name = self._get_table_name(session_id)
         search_results = []
         
         with self._get_connection() as conn:
             for result in results:
-                # 根据 vector_id 查找元数据
+                # 向量 ID 与 SQLite 主键一致，不依赖插入顺序或旧索引的行号。
                 cursor = conn.execute(
-                    f"SELECT * FROM {table_name} WHERE vector_id = ?",
+                    f"SELECT * FROM {table_name} WHERE id = ?",
                     (result.id,),
                 )
                 row = cursor.fetchone()
@@ -695,6 +735,15 @@ class MemoryStore:
                     WHERE session_id = ?
                 """, (session_id,))
         
+        if deleted and (db := self._vector_dbs.get(session_id)):
+            # 已加载的索引立刻删除。未加载的旧版本在下次打开时按 SQLite 核对。
+            db.remove_records({memory_id})
+            if self.config.auto_save:
+                try:
+                    db.save()
+                except (OSError, RuntimeError):
+                    self._vector_dbs.pop(session_id, None)
+                    print("[MemoryStore] 记录已删除，索引将在下次访问时修复。")
         return deleted
 
     def clear_session(self, session_id: str) -> int:
@@ -726,13 +775,13 @@ class MemoryStore:
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         
         # 删除向量索引缓存
-        if session_id in self._vector_dbs:
-            del self._vector_dbs[session_id]
+        self._vector_dbs.pop(session_id, None)
+        self._index_locks.pop(session_id, None)
         
         # 删除向量索引文件
-        vector_path = self._get_vector_index_path(session_id)
-        index_file = Path(f"{vector_path}.index")
-        if index_file.exists():
+        vector_path = Path(self._get_vector_index_path(session_id))
+        vector_path.with_suffix(".index").unlink(missing_ok=True)
+        for index_file in self.vectors_dir.glob(f"{vector_path.name}.v1-*.index"):
             index_file.unlink()
         
         self._existing_tables.discard(table_name)

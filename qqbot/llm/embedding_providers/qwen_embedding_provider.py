@@ -19,15 +19,8 @@ from __future__ import annotations
 from openai import AsyncOpenAI
 
 from qqbot.llm.embedding_providers.base_embedding import BaseEmbeddingProvider
-from ..register import register_provider
 
 
-@register_provider(
-    name="qwen_embedding",
-    description="阿里云 DashScope Embedding (text-embedding-v3)",
-    default_model="text-embedding-v3",
-    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-)
 class QwenEmbeddingProvider(BaseEmbeddingProvider):
     """
     阿里云 DashScope Embedding Provider

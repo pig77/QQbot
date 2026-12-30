@@ -57,17 +57,28 @@ class Settings(BaseSettings):
     # Pydantic 按声明顺序校验。先确定默认别名，才能判断哪个模型配置出错时要停止启动。
     default_model: str = "qwen"
     models: dict[str, ModelSettings] = Field(default_factory=dict)
+    # 摘要在启动时选定，随后切换某个会话的聊天模型不会改变它。
+    summary_model: str = ""
     embedding_provider: Literal["off", "qwen", "ollama"] = "off"
+    embedding_model: str = ""
+    embedding_dimensions: PositiveInt = 1024
+    vision_model: str = "qwen-vl-plus"
+    image_gen_model: str = "wan2.7-image"
 
     # 即使打印或导出整个配置，也不包含密钥字段。
     dashscope_api_key: SecretStr = Field(default="", exclude=True, repr=False)
     deepseek_api_key: SecretStr = Field(default="", exclude=True, repr=False)
     tavily_api_key: SecretStr = Field(default="", exclude=True, repr=False)
+    vision_api_key: SecretStr = Field(default="", exclude=True, repr=False)
+    image_gen_api_key: SecretStr = Field(default="", exclude=True, repr=False)
 
-    @field_validator("dashscope_api_key", "deepseek_api_key", "tavily_api_key", mode="before")
+    @field_validator(
+        "dashscope_api_key", "deepseek_api_key", "tavily_api_key", "vision_api_key", "image_gen_api_key",
+        "summary_model", "embedding_model", "vision_model", "image_gen_model", mode="before",
+    )
     @classmethod
-    def strip_key(cls, value: str | SecretStr) -> str | SecretStr:
-        """去掉复制密钥时带入的空白，只有空格的值按未配置处理。"""
+    def strip_optional(cls, value: str | SecretStr) -> str | SecretStr:
+        """去掉复制时带入的空白，只有空格的值按未配置处理。"""
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("default_model")
@@ -125,6 +136,7 @@ class Settings(BaseSettings):
                 raise ValueError(f"默认模型缺少 {model.api_key_env}")
             del self.models[alias]
 
+        self.summary_model = self.summary_model.lower() or self.default_model
         if self.embedding_provider == "qwen" and not self.dashscope_api_key:
             self.embedding_provider = "off"
         return self

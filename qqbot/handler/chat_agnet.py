@@ -19,38 +19,8 @@ from collections.abc import AsyncGenerator
 
 from qqbot.handler.config.handler_config import HandlerConfig
 from qqbot.handler.event import QqMessageEvent
-from qqbot.handler.pipeline import (
-    PipelineDispatcher,
-    PipelineContext,
-    create_pipeline,
-)
+from qqbot.handler.pipeline import get_pipeline
 from qqbot.platform.schemas.qqbot_message import QqBotMessage
-
-_pipeline: PipelineDispatcher | None = None
-_pipeline_ctx: PipelineContext | None = None
-_initialized: bool = False
-
-
-async def _init_pipeline(bot=None) -> PipelineDispatcher:
-    """
-    初始化 Pipeline（单例模式）
-
-    Args:
-        bot: Bot 实例（用于发送消息）
-
-    Returns:
-        PipelineDispatcher 实例
-    """
-    global _pipeline, _pipeline_ctx, _initialized
-
-    if _initialized and _pipeline is not None:
-        return _pipeline
-
-    config = HandlerConfig()
-    _pipeline = await create_pipeline(config, bot)
-    _initialized = True
-
-    return _pipeline
 
 
 async def handle_message(qq_bot_message: QqBotMessage, bot=None) -> AsyncGenerator[str, None] | str:
@@ -71,7 +41,7 @@ async def handle_message(qq_bot_message: QqBotMessage, bot=None) -> AsyncGenerat
         - 分段模式: AsyncGenerator，逐段 yield
         - 不分段模式: str，完整文本
     """
-    pipeline = await _init_pipeline(bot)
+    pipeline = await get_pipeline(bot=bot)
 
     event = QqMessageEvent(raw_message=qq_bot_message)
 

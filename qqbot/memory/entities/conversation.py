@@ -42,6 +42,7 @@ class Conversation:
     message_count: int = 0
     created_at: int = 0
     updated_at: int = 0
+    model_alias: str | None = None  # 只存用户明确选择的聊天模型别名
 
     def to_llm_messages(self, keep_turns: int = 10) -> list[dict]:
         """
