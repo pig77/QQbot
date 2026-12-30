@@ -2,7 +2,7 @@
 """
 预处理阶段
 
-对消息进行预处理，如提取文本、设置角色等。
+提取正文并保存原始文本。权限判断始终使用事件中的群角色。
 """
 
 from collections.abc import AsyncGenerator
@@ -16,14 +16,7 @@ if TYPE_CHECKING:
 
 
 class PreprocessStage(Stage):
-    """
-    预处理阶段
-    
-    负责：
-    1. 提取消息文本
-    2. 设置发送者角色
-    3. 解析命令
-    """
+    """保留原始消息，供后续处理使用。"""
     
     async def initialize(self, ctx: "PipelineContext") -> None:
         """初始化"""
@@ -37,9 +30,6 @@ class PreprocessStage(Stage):
         # 提取消息文本
         if not event.message_str:
             event.message_str = self._extract_text(event)
-        
-        # 设置发送者角色
-        event.role = self._get_role(event)
         
         # 存储到额外数据
         event.set_extra("original_message", event.message_str)
@@ -65,13 +55,3 @@ class PreprocessStage(Stage):
                     text_parts.append(f"@{nickname}")
         
         return "".join(text_parts)
-    
-    def _get_role(self, event: "QqMessageEvent") -> str:
-        """获取发送者角色"""
-        raw_msg = event.raw_message
-        sender = raw_msg.sender
-        
-        if hasattr(sender, "role"):
-            return sender.role
-        
-        return "member"

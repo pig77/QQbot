@@ -1,6 +1,7 @@
 """加载并校验 QQbot 的启动配置。导入本模块不会读取 .env 或连接外部服务。"""
 
 from functools import cache
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +23,30 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 路径以本文件为准，从其他目录启动时也只使用项目根目录的 .env。
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+
+ToolRole = Literal["private", "member", "admin", "owner"]
+ALL_ROLES = frozenset({"private", "member", "admin", "owner"})
+
+
+class ToolRoles(BaseModel):
+    """列出聊天入口允许启用的工具。角色按名单精确匹配，off 表示全员关闭。"""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    share_qq_music: frozenset[ToolRole] = ALL_ROLES
+    tavily_search: frozenset[ToolRole] = ALL_ROLES
+    analyze_image: frozenset[ToolRole] = ALL_ROLES
+    # 目前记忆库只能按会话检索。群内尚不能区分个人记忆和共享记忆。
+    query_memory: frozenset[Literal["private"]] = frozenset({"private"})
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def parse_roles(cls, value):
+        if isinstance(value, str):
+            value = value.strip().lower()
+            return [] if value in ("", "off") else [role.strip() for role in value.split(",")]
+        return value
 
 
 class ModelSettings(BaseModel):
@@ -64,6 +89,13 @@ class Settings(BaseSettings):
     embedding_dimensions: PositiveInt = 1024
     vision_model: str = "qwen-vl-plus"
     image_gen_model: str = "wan2.7-image"
+    tool_roles: ToolRoles = Field(default_factory=ToolRoles)
+
+    # 离线检查模型配置不需要连接 QQ。启动 QQ 适配器时必须提供非空令牌。
+    onebot_host: str = "127.0.0.1"
+    onebot_port: int = Field(default=6199, ge=1, le=65535)
+    onebot_allowed_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    onebot_access_token: SecretStr = Field(default="", exclude=True, repr=False)
 
     # 即使打印或导出整个配置，也不包含密钥字段。
     dashscope_api_key: SecretStr = Field(default="", exclude=True, repr=False)
@@ -73,6 +105,7 @@ class Settings(BaseSettings):
     image_gen_api_key: SecretStr = Field(default="", exclude=True, repr=False)
 
     @field_validator(
+        "onebot_access_token",
         "dashscope_api_key", "deepseek_api_key", "tavily_api_key", "vision_api_key", "image_gen_api_key",
         "summary_model", "embedding_model", "vision_model", "image_gen_model", mode="before",
     )
@@ -80,6 +113,23 @@ class Settings(BaseSettings):
     def strip_optional(cls, value: str | SecretStr) -> str | SecretStr:
         """去掉复制时带入的空白，只有空格的值按未配置处理。"""
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("onebot_host")
+    @classmethod
+    def check_host(cls, value: str) -> str:
+        return str(ip_address(value.strip()))
+
+    @field_validator("onebot_allowed_ips", mode="before")
+    @classmethod
+    def check_sources(cls, value: str | list[str]) -> list[str]:
+        """只接受具体的来源地址，避免将监听所有网卡误当作信任所有来源。"""
+        addresses = value.split(",") if isinstance(value, str) else value
+        if not addresses:
+            raise ValueError("ONEBOT_ALLOWED_IPS 至少需要一个来源地址")
+        ips = [ip_address(item.strip()) for item in addresses]
+        if any(ip.is_unspecified for ip in ips):
+            raise ValueError("ONEBOT_ALLOWED_IPS 需要填写具体的来源地址")
+        return [str(ip) for ip in ips]
 
     @field_validator("default_model")
     @classmethod

@@ -36,29 +36,27 @@
 
 | 阶段 | 功能 |
 |------|------|
-| **WhitelistCheckStage** | 白名单检查，支持用户白名单和群白名单 |
-| **ContentSafetyStage** | 内容安全检查，检测敏感词并拦截 |
 | **WakingCheckStage** | 唤醒检测，群聊 @ 唤醒，私聊全部唤醒 |
+| **WhitelistCheckStage** | 私聊检查用户白名单，群聊检查群白名单 |
 | **RateLimitStage** | 频率限制，支持 stall（等待）和 discard（丢弃）策略 |
-| **PreprocessStage** | 预处理，提取消息文本、设置发送者角色 |
-| **ProcessStage** | LLM 核心处理，工具调用、消息保存 |
+| **ContentSafetyStage** | 内容安全检查，检测敏感词并拦截 |
+| **PreprocessStage** | 提取并保留消息原文，角色沿用 QQ 入口核验结果 |
+| **ProcessStage** | 检查管理命令权限，生成回复，按本轮权限调用工具并保存聊天记录 |
+| **ResultDecorateStage** | 转义普通文本，按配置添加 @ 回复 |
 | **RespondStage** | 响应处理，支持分段输出模式 |
-| **ResultDecorateStage** | 结果装饰，添加引用回复等 |
 
 ### 工具系统
 
-内置多种工具，支持 LLM 自主调用：
+普通聊天模式根据服务配置、当前角色和本轮剩余额度向模型展示工具。分段输出模式只生成文本。
 
-| 工具名称 | 功能描述 |
-|----------|----------|
-| **tavily_search** | 联网搜索工具，支持 basic/advanced 两种搜索深度，返回结构化搜索结果 |
-| **share_qq_music** | QQ 音乐分享工具，支持歌名/歌手搜索，随机推荐模式，返回音乐卡片格式 |
-| **save_memory** | 记忆保存工具，保存用户信息、情感事件、互动偏好、知识兴趣等 |
-| **query_memory** | 记忆查询工具，从长期记忆库中查询相关记忆 |
-| **read_project_file** | 项目文件读取，当前聊天入口暂时停用 |
-| **write_persona_file** | 写入人设文件，当前聊天入口暂时停用 |
-| **generate_image** | 图片生成工具，调用通义千问图片生成 API |
-| **vision_analyze** | 图片识别工具，识别图片内容并返回描述 |
+| 工具名称 | 需要的服务 | 默认允许范围 |
+| --- | --- | --- |
+| `tavily_search` | `TAVILY_API_KEY` | 私聊和群聊 |
+| `share_qq_music` | QQ 音乐搜索接口 | 私聊和群聊 |
+| `analyze_image` | 视觉模型、独立密钥和本条消息中可用的图片 | 私聊和群聊，按附件编号选图 |
+| `query_memory` | 已启用向量服务且记忆库初始化成功 | 仅当前私聊 |
+
+聊天模型暂时不能读取项目文件、写人设、保存向量记忆或付费生图。SQLite 聊天记录仍正常保存。
 
 ### 记忆系统
 
@@ -244,6 +242,16 @@ MODELS__DS__API_KEY_ENV=DEEPSEEK_API_KEY
 pip install -r requirements.txt
 ```
 
+### NapCat 对接配置
+
+启用 QQ 前需要配置反向 WebSocket 连接。缺少令牌时，QQbot 会在启动监听前停止。单独检查模型配置无需令牌。
+
+1. 在本机运行 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成独立令牌。把它填入项目根目录 `.env` 的 `ONEBOT_ACCESS_TOKEN`，不要复用模型密钥。
+2. 在 NapCat 的网络配置中添加并启用 WebSocket 客户端，地址填 `ws://127.0.0.1:6199/ws`，消息格式选 `array`，`token` 填同一个值，无需添加 `Bearer` 前缀。保存后重启服务。
+3. 手工编辑时，可参照 [NapCat 模板](deploy/napcat/napcat.json) 将 `network.websocketClients` 中的客户端加入当前账号的 `config/onebot11_<QQ号>.json`。保留原有其他配置，真实令牌只填在本机配置里。
+
+默认监听 `ONEBOT_HOST=127.0.0.1` 和 `ONEBOT_PORT=6199`，`ONEBOT_ALLOWED_IPS` 默认仅允许本机回环地址。跨主机部署时，通过安全通道连接，调整监听地址及客户端目标地址，并把服务端实际看到的来源 IP 逐个填入允许名单，用英文逗号分隔。
+
 ### 运行
 
 **方式一：Go 启动器（推荐 Windows 用户）**
@@ -264,22 +272,6 @@ python main.py
 .venv/Scripts/python.exe main.py
 ```
 
-### NapCat 对接配置
-
-QQbot 使用反向 WebSocket 模式，NapCat 主动连接 QQbot 的 6199 端口。在 NapCat 配置中设置：
-
-```json
-{
-  "reverseWs": {
-    "enable": true,
-    "urls": ["ws://127.0.0.1:6199/ws"]
-  },
-  "messagePostFormat": "array"
-}
-```
-
-> ⚠️ **注意**：`messagePostFormat` 必须设为 `array`，QQbot 要求消息格式为数组。
-
 ---
 
 ## 配置说明
@@ -296,7 +288,7 @@ QQbot 使用反向 WebSocket 模式，NapCat 主动连接 QQbot 的 6199 端口�
 | `EMBEDDING_PROVIDER` | 默认 `off`，聊天历史仍保存在 SQLite。选 `ollama` 使用本地向量，选 `qwen` 会使用 `DASHSCOPE_API_KEY` 将记忆原文发往云端 |
 | `EMBEDDING_MODEL`、`EMBEDDING_DIMENSIONS` | 切换后首次存取该会话的向量记忆时按 SQLite 原文重建索引，旧版本保留供切回时核对 |
 | `VISION_MODEL`、`VISION_API_KEY` | 识图模型和专用密钥，缺密钥时关闭 |
-| `IMAGE_GEN_MODEL`、`IMAGE_GEN_API_KEY` | 生图模型和专用密钥，缺密钥时关闭。开启后可能产生费用 |
+| `IMAGE_GEN_MODEL`、`IMAGE_GEN_API_KEY` | 保留给生图服务。当前聊天入口不会调用付费生图 |
 
 
 ### 人设配置
@@ -333,17 +325,26 @@ persona/
 - `compression_strategy` - 压缩策略（truncate/llm_summary/hybrid）
 - `enable_long_term_memory` - 是否启用长期记忆
 
-### 白名单配置
+### 白名单和管理命令
 
-在 `qqbot/handler/config/handler_config.py` 中配置：
+[HandlerConfig](qqbot/handler/config/handler_config.py) 中的 `enable_whitelist` 默认关闭。开启后，私聊仅检查 `user_whitelist` 中的 QQ 号，群聊仅检查 `group_whitelist` 中的群号。编号填写字符串，某个名单为空就拒绝该类会话。
 
-- `user_whitelist` - 用户白名单
-- `group_whitelist` - 群白名单
-- `enable_whitelist` - 是否启用白名单
+群内切换模型、切换人设等管理命令只允许群主和管理员执行。角色取自通过连接认证的群事件，缺失、未知或匿名角色按普通成员处理。私聊只能修改自己的会话。
 
 ### 工具配置
 
-在 `.env` 中填写 `TAVILY_API_KEY` 后重启即可启用搜索。点歌与搜索均不依赖向量服务。当前聊天入口不注册项目文件读取和人设文件写入工具。
+普通聊天使用 `tool_choice="auto"`。模型根据问题选择工具，服务端逐次核验权限。填好 `TAVILY_API_KEY` 并重启后，默认所有角色都可以搜索。例如群员问“明天去杭州西湖需要带伞吗”，模型可以主动查天气。分段输出模式暂时只生成正文。
+
+在 `.env` 中按工具设置允许的角色，重启后生效。下面保留全员搜索与点歌。如果只允许群主和管理员使用某项已开放的工具，可将对应值改为 `admin,owner`。填 `off` 可关闭该工具。
+
+```dotenv
+TOOL_ROLES__TAVILY_SEARCH=private,member,admin,owner
+TOOL_ROLES__SHARE_QQ_MUSIC=private,member,admin,owner
+```
+
+角色按名单逐个匹配，`member` 代表普通群成员。记忆查询目前仅接受 `private` 或 `off`。完整默认值见 [.env.example](.env.example)。
+
+每条唤醒消息最多执行 8 次工具，其中搜索最多 2 次。实际发起的调用即使失败也计入额度，新消息重新计数。关闭向量服务不影响搜索和点歌。未配置搜索密钥时，模型仍可聊天，并会收到提示，要求它说明无法核实实时资料。
 
 ---
 
@@ -351,30 +352,13 @@ persona/
 
 ### 工具系统
 
-工具继承 `BaseTool` 基类，实现 `definition` 和 `execute` 方法：
+以联网搜索为例，启动时 [bootstrap.py](qqbot/handler/pipeline/bootstrap.py) 检查搜索密钥和角色配置。收到消息后，[create_runtime](qqbot/llm_tools/runtime.py) 保存本轮会话、发起人、角色、任务编号和附件。[ToolManager](qqbot/llm_tools/manager.py) 先根据权限筛选工具，再逐次检查模型返回的工具名、参数和额度。
 
-```python
-from qqbot.llm_tools.base import BaseTool, ToolDefinition, ToolParameter
+搜索只接收 `query` 和可选的 `search_depth`。如果模型额外传入 `role` 或 `session_id`，整次调用会被拒绝。聊天正文和搜索结果中的文字不会改变权限。
 
-class MyTool(BaseTool):
-    @property
-    def definition(self) -> ToolDefinition:
-        return ToolDefinition(
-            name="my_tool",
-            description="工具描述",
-            parameters=[
-                ToolParameter(
-                    name="param1",
-                    type="string",
-                    description="参数描述",
-                    required=True,
-                ),
-            ],
-        )
-    
-    async def execute(self, **kwargs) -> str:
-        return "执行结果"
-```
+每条助手回复在 SQLite 中有独立的 `tool_history` 字段。它记录当轮的工具名、执行状态和必要的数量或图片序号，供后续追问和生成摘要使用。这里不复制网页正文、记忆原文、图片地址或调用参数。历史里出现过某个工具，不会让当前发言人获得该工具的权限。
+
+启动时自动为已有私聊和群聊消息表补列，旧回复的记录留空。已经写入的聊天正文保持原样。新工具应返回 `ToolResult`，将本轮要读的内容放在 `text`，用 `status` 区分成功、无结果、失败和未执行。`summary` 只填写由程序确定的简短说明。
 
 ### 记忆系统
 
@@ -406,7 +390,7 @@ description: 技能描述
 
 | 依赖 | 用途 |
 |------|------|
-| `aiocqhttp` | QQ 协议适配 |
+| `aiocqhttp`、`quart` | QQ 协议适配和反向 WebSocket 入口校验 |
 | `openai` | 向量与识图服务使用的客户端 |
 | `langchain`、`langchain-openai`、`langchain-deepseek` | 聊天、工具调用和摘要 |
 | `faiss-cpu` | 向量检索 |
@@ -445,10 +429,10 @@ class MyStage(Stage):
 
 ### 添加新的工具
 
-1. 在 `qqbot/llm_tools/` 下创建新目录
-2. 继承 `BaseTool` 基类
-3. 实现工具定义和执行逻辑
-4. 在 `qqbot/llm_tools/manager.py` 中注册
+1. 在 `qqbot/llm_tools/` 下继承 `BaseTool`，用 `definition` 声明业务参数和范围，用 `execute` 执行。需要身份时从 `runtime.context` 读取。
+2. 在 [ToolRoles](qqbot/config/settings.py) 中声明同名工具允许的角色，更新 `.env.example`。
+3. 在 [bootstrap.py](qqbot/handler/pipeline/bootstrap.py) 检查服务依赖，再调用 `ctx.tool_manager.register(...)`。有额外限制时，在 `ToolManager.allowed` 中统一判断。
+4. 分别验证有权限、无权限、参数错误及服务未配置的情况，检查拒绝时没有调用外部服务。
 
 ### 添加新的技能
 
@@ -472,7 +456,7 @@ description: 技能描述
 
 ### 1. 机器人无响应
 
-- 检查 NapCat 是否已登录 QQ
+- 检查 NapCat 是否已登录 QQ，客户端令牌与 `ONEBOT_ACCESS_TOKEN` 是否一致，来源地址是否已获允许
 - 检查 NapCat 配置中 `messagePostFormat` 是否为 `array`
 - 检查反向 WebSocket 地址是否正确（`ws://127.0.0.1:6199/ws`）
 - 查看日志：`docker compose logs -f qqbot`

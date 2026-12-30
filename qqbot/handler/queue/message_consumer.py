@@ -103,8 +103,6 @@ class MessageConsumer:
 
         async with lock:
             try:
-                print(f"📤 [消费者] 开始处理: {qbm.sender.nickname}: {qbm.message_str[:30]}...")
-
                 content = await self._handler(qbm, self.bot)
 
                 if content:

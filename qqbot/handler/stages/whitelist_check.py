@@ -24,9 +24,9 @@ class WhitelistCheckStage(Stage):
     
     async def initialize(self, ctx: "PipelineContext") -> None:
         """初始化"""
-        self.ctx = ctx
         self.enable_whitelist = ctx.config.enable_whitelist
-        self.whitelist = set(ctx.config.whitelist)
+        self.user_whitelist = set(ctx.config.user_whitelist)
+        self.group_whitelist = set(ctx.config.group_whitelist)
     
     async def process(
         self,
@@ -38,21 +38,13 @@ class WhitelistCheckStage(Stage):
             yield
             return
         
-        # 检查发送者是否在白名单中
-        sender_id = event.sender_id
-        group_id = event.group_id
-        
-        # 检查用户白名单
-        if sender_id in self.whitelist:
-            yield
+        # 用户号和群号可以相同。即使某人获准私聊，也不能借此在未授权的群中使用机器人。
+        if event.is_group:
+            allowed = event.group_id in self.group_whitelist
+        else:
+            allowed = event.sender_id in self.user_whitelist
+
+        if not allowed:
+            event.stop_event()
             return
-        
-        # 检查群白名单
-        if group_id and group_id in self.whitelist:
-            yield
-            return
-        
-        # 不在白名单中，终止事件
-        if self.ctx.config.debug_mode:
-            print(f"[WhitelistCheck] {sender_id} 不在白名单中")
-        event.stop_event()
+        yield

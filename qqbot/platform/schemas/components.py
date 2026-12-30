@@ -1,6 +1,7 @@
 # coding = utf8
 from enum import Enum
 
+from aiocqhttp.message import escape
 from pydantic import BaseModel
 
 
@@ -125,7 +126,12 @@ class Music(BaseMessageComponent):
         Returns:
             CQ 码字符串
         """
-        return f"[CQ:music,type=custom,url={self.jump_url},audio={self.jump_url},title={self.song_title},content={self.singer},image={self.img_url}]"
+        # 歌名、歌手等来自外部搜索。转义参数分隔符，避免它们被当成额外的 QQ 指令。
+        url = escape(self.jump_url)
+        return (
+            f"[CQ:music,type=custom,url={url},audio={url},title={escape(self.song_title)},"
+            f"content={escape(self.singer)},image={escape(self.img_url or '')}]"
+        )
 
 
 class Share(BaseMessageComponent):

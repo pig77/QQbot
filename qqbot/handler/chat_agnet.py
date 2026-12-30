@@ -17,7 +17,6 @@
 
 from collections.abc import AsyncGenerator
 
-from qqbot.handler.config.handler_config import HandlerConfig
 from qqbot.handler.event import QqMessageEvent
 from qqbot.handler.pipeline import get_pipeline
 from qqbot.platform.schemas.qqbot_message import QqBotMessage
@@ -60,14 +59,11 @@ async def handle_message(qq_bot_message: QqBotMessage, bot=None) -> AsyncGenerat
             return _segment_generator(result.segments)
 
         main_text = result.get_text()
-        print(result)
         if result.extra_messages and bot:
             import asyncio
 
-            print(f"[DEBUG] extra_messages 数量: {len(result.extra_messages)}, bot 存在: {bot is not None}")
             for extra_msg in result.extra_messages:
                 try:
-                    print(f"[DEBUG] 发送额外消息: {extra_msg[:200]}...")
                     if qq_bot_message.group_id:
                         await bot.send_group_msg(
                             group_id=int(qq_bot_message.group_id),
@@ -79,8 +75,8 @@ async def handle_message(qq_bot_message: QqBotMessage, bot=None) -> AsyncGenerat
                             message=extra_msg,
                         )
                     await asyncio.sleep(0.5)
-                except Exception as e:
-                    print(f"[handle_message] 发送额外消息失败: {e}")
+                except Exception as exc:
+                    print(f"[发送] 额外消息发送失败（{type(exc).__name__}）")
 
         return main_text
 
@@ -99,20 +95,4 @@ async def _segment_generator(segments: list[str]) -> AsyncGenerator[str, None]:
     """
     for segment in segments:
         if segment.strip():
-            if HandlerConfig.debug_mode:
-                print(f"[segment] 第{segments.index(segment) + 1}段消息: {segment}")
             yield segment
-
-
-def _get_session_type(qq_bot_message: QqBotMessage) -> str:
-    """获取会话类型（向后兼容）"""
-    if qq_bot_message.group_id:
-        return "group"
-    return "private"
-
-
-def _get_target_id(qq_bot_message: QqBotMessage) -> str:
-    """获取目标ID（向后兼容）"""
-    if qq_bot_message.group_id:
-        return qq_bot_message.group_id
-    return qq_bot_message.sender.user_id

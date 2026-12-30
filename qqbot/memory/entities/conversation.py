@@ -52,12 +52,9 @@ class Conversation:
             keep_turns: 保留最新轮数
 
         Returns:
-            LLM 消息列表：[系统提示] + [历史摘要] + [最新 N 轮对话]
+            历史摘要和最近 N 轮对话。当前人设由 WorkingMemory 统一添加。
         """
         result = []
-
-        if self.system_prompt:
-            result.append(Message.system(self.system_prompt).to_dict())
 
         if self.summary:
             result.append(Message.system(f"【之前的对话摘要】\n{self.summary}").to_dict())
@@ -67,7 +64,7 @@ class Conversation:
 
         for msg in recent_messages:
             if msg.role != "system":
-                result.append({"role": msg.role, "content": msg.content})
+                result.append(msg.to_message().to_dict())
 
         return result
 

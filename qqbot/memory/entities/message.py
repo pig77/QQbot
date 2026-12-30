@@ -6,7 +6,12 @@
 """
 
 from dataclasses import dataclass, field
+from sqlite3 import Row
 from typing import Literal, Any
+
+
+# 这个前缀由历史回放时添加。模型自己复述的同名标签只按普通文字处理。
+TOOL_HISTORY_PREFIX = "【该轮工具记录】"
 
 
 @dataclass
@@ -146,6 +151,7 @@ class MessageRecord:
         is_important: 是否重要
         emotion_tag: 情感标签
         created_at: 创建时间戳
+        tool_history: 本轮助手调用工具留下的简短记录，未调用时为空
     """
     
     id: int = 0
@@ -160,28 +166,31 @@ class MessageRecord:
     is_important: bool = False
     emotion_tag: str = ""
     created_at: int = 0
-    
+    tool_history: str = ""
+
     @classmethod
-    def from_row(cls, row: tuple, group_id: str = "") -> "MessageRecord":
-        """从数据库行创建"""
+    def from_row(cls, row: Row) -> "MessageRecord":
+        """按列名读取，避免私聊缺少群号、昵称或旧表补列顺序不同时字段错位。"""
+        data = dict(row)
         return cls(
-            id=row[0],
-            session_id=row[1],
-            role=row[2],
-            content=row[3],
-            token_count=row[4],
-            user_id=row[5] if len(row) > 5 else "",
-            sender_name=row[6] if len(row) > 6 else "",
-            group_id=group_id,
-            persona_id=row[7] if len(row) > 7 else None,
-            is_important=bool(row[8]) if len(row) > 8 else False,
-            emotion_tag=row[9] if len(row) > 9 else "",
-            created_at=row[10] if len(row) > 10 else 0,
+            id=data["id"],
+            session_id=data["session_id"],
+            role=data["role"],
+            content=data["content"],
+            token_count=data["token_count"] or 0,
+            user_id=data["user_id"] or "",
+            sender_name=data.get("sender_name") or "",
+            group_id=data.get("group_id") or "",
+            persona_id=data["persona_id"],
+            is_important=bool(data["is_important"]),
+            emotion_tag=data["emotion_tag"] or "",
+            created_at=data["created_at"] or 0,
+            tool_history=data["tool_history"] or "",
         )
     
     def to_message(self) -> Message:
-        """转换为 Message 对象"""
-        return Message(
-            role=self.role,
-            content=self.content,
-        )
+        """回放历史时才附上工具记录，保留当时发给用户的回复原文。"""
+        content = self.content
+        if self.role == "assistant" and self.tool_history:
+            content = f"{TOOL_HISTORY_PREFIX}{self.tool_history}\n{content}"
+        return Message(role=self.role, content=content)

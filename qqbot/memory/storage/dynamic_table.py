@@ -36,7 +36,8 @@ class DynamicTableManager(BaseDatabase):
             is_important BOOLEAN DEFAULT 0,
             emotion_tag TEXT,
             created_at INTEGER,
-            
+            tool_history TEXT NOT NULL DEFAULT '',
+
             FOREIGN KEY (session_id) REFERENCES conversations(session_id) ON DELETE CASCADE
         );
     """
@@ -68,7 +69,9 @@ class DynamicTableManager(BaseDatabase):
     def _init_base_tables(self):
         """初始化基础表"""
         with self._get_connection() as conn:
+            # 建表和补列使用同一事务，避免启动中断时只升级了部分群。
             conn.executescript("""
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS personas (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
@@ -105,7 +108,8 @@ class DynamicTableManager(BaseDatabase):
                     is_important BOOLEAN DEFAULT 0,
                     emotion_tag TEXT,
                     created_at INTEGER,
-                    
+                    tool_history TEXT NOT NULL DEFAULT '',
+
                     FOREIGN KEY (session_id) REFERENCES conversations(session_id) ON DELETE CASCADE
                 );
                 
@@ -118,38 +122,34 @@ class DynamicTableManager(BaseDatabase):
             """)
 
             self._load_existing_group_tables(conn)
-            self._migrate_add_persona_id(conn)
+            self._migrate_message_tables(conn)
             # 旧会话保留 NULL，重启后仍跟随默认模型，不把当时的默认值固化到库里。
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
             if "model_alias" not in columns:
                 conn.execute("ALTER TABLE conversations ADD COLUMN model_alias TEXT")
 
-    def _migrate_add_persona_id(self, conn):
-        """为消息表添加 persona_id 列"""
-        cursor = conn.execute("PRAGMA table_info(private_messages)")
-        columns = [row[1] for row in cursor.fetchall()]
-        if "persona_id" not in columns:
-            conn.execute("ALTER TABLE private_messages ADD COLUMN persona_id INTEGER")
-            print("[数据库迁移] private_messages 表添加 persona_id 列")
-
-        for table_name in list(self._existing_tables):
-            cursor = conn.execute(f"PRAGMA table_info({table_name})")
-            columns = [row[1] for row in cursor.fetchall()]
+    def _migrate_message_tables(self, conn: sqlite3.Connection) -> None:
+        """启动时一次性补齐私聊和所有已有群表的列，旧消息没有工具记录，保持空字符串。"""
+        for table_name in ("private_messages", *self._existing_tables):
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})")}
             if "persona_id" not in columns:
                 conn.execute(f"ALTER TABLE {table_name} ADD COLUMN persona_id INTEGER")
-                print(f"[数据库迁移] {table_name} 表添加 persona_id 列")
+            if "tool_history" not in columns:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN tool_history TEXT NOT NULL DEFAULT ''")
 
     def _load_existing_group_tables(self, conn):
         """加载已有群消息表到缓存"""
         cursor = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'group_messages_%'"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'group_messages_*'"
         )
-        for row in cursor.fetchall():
-            self._existing_tables.add(row[0])
+        for row in cursor:
+            # 迁移会直接引用表名，只处理实际的数字群号，跳过同前缀的备份等无关表。
+            if self._validate_group_id(row["name"].removeprefix("group_messages_")):
+                self._existing_tables.add(row["name"])
 
     def _validate_group_id(self, group_id: str) -> bool:
         """验证群ID格式"""
-        return bool(self.GROUP_ID_PATTERN.match(group_id))
+        return bool(self.GROUP_ID_PATTERN.fullmatch(group_id))
 
     def get_group_table_name(self, group_id: str) -> str:
         """生成群消息表名"""

@@ -148,10 +148,11 @@ class SessionManager:
             model_alias=row["model_alias"],
             persona_id=persona_id,
             system_prompt=system_prompt,
+            # 未压缩只表示没有摘要，近期对话和工具记录仍然存在。
             summary=(
                 f"先将历史消息翻译为白话再结合新的消息回答，这是历史消息：{summary}\n回答请使用现代白话"
                 if summary
-                else "没有历史消息"
+                else ""
             ),
             message_count=row["message_count"],
             created_at=row["created_at"],
@@ -229,9 +230,7 @@ class SessionManager:
                 (now, session_id),
             )
         else:
-            has_summary = bool(conv.summary and conv.summary != "没有历史消息")
-
-            if has_summary and self.config.enable_summary:
+            if conv.summary and self.config.enable_summary:
                 conv = self.load_messages(conv, limit=self.config.keep_turns * 2)
                 if conv.messages:
                     switch_prompt = self.config.change_persona_prompt.format(

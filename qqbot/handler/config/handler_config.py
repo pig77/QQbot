@@ -6,7 +6,6 @@ Handler 配置
 """
 
 from dataclasses import dataclass, field
-from typing import List
 
 
 @dataclass
@@ -20,8 +19,9 @@ class HandlerConfig:
     # ==================== 白名单配置 ====================
     # 是否启用白名单
     enable_whitelist: bool = False
-    # 白名单列表（用户ID或群ID）
-    whitelist: List[str] = field(default_factory=list)
+    # 开启后，私聊只看用户 ID，群聊只看群号。某一项为空时拒绝该类会话。
+    user_whitelist: list[str] = field(default_factory=list)
+    group_whitelist: list[str] = field(default_factory=list)
 
     # ==================== 限流配置 ====================
     # 限流次数（在限流时间窗口内最大请求数）
@@ -41,15 +41,15 @@ class HandlerConfig:
     # 是否启用内容安全检查
     enable_content_safety: bool = False
     # 敏感词列表
-    content_safety_keywords: List[str] = field(default_factory=list)
+    content_safety_keywords: list[str] = field(default_factory=list)
 
     # ==================== 调试配置 ====================
     # 调试模式
-    debug_mode: bool = True
+    debug_mode: bool = False
 
     # ==================== 命令配置 ====================
     # 命令前缀
-    command_prefixes: List[str] = field(default_factory=lambda: ["/"])
+    command_prefixes: list[str] = field(default_factory=lambda: ["/"])
 
     # ==================== 分段输出配置 ====================
     # 是否启用分段输出（模拟真人打字效果）

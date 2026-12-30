@@ -4,10 +4,12 @@
 让 LLM 能够识别用户发送的图片内容。
 """
 
-from typing import Optional
+from langchain.tools import ToolRuntime
 
-from qqbot.llm_tools.base import BaseTool, ToolDefinition, ToolParameter
 from qqbot.llm.vision_providers import BaseVisionProvider
+from qqbot.llm_tools.base import BaseTool, ToolDefinition, ToolParameter
+from qqbot.llm_tools.entities import ToolResult
+from qqbot.llm_tools.runtime import ToolContext
 
 
 class AnalyzeImageTool(BaseTool):
@@ -31,10 +33,11 @@ class AnalyzeImageTool(BaseTool):
             ),
             parameters=[
                 ToolParameter(
-                    name="image_url",
-                    type="string",
-                    description="图片的 URL 地址",
-                    required=True,
+                    name="image_index",
+                    type="integer",
+                    description="当前消息中的第几张图片，默认第一张",
+                    required=False,
+                    minimum=1,
                 ),
                 ToolParameter(
                     name="prompt",
@@ -47,25 +50,14 @@ class AnalyzeImageTool(BaseTool):
 
     async def execute(
         self,
-        image_url: str,
+        *,
+        runtime: ToolRuntime[ToolContext],
+        image_index: int = 1,
         prompt: str = "请详细描述这张图片的内容",
-        **kwargs,
-    ) -> str:
-        """执行图片分析"""
-        debug_mode = kwargs.get("_debug_mode", False)
-
-        if debug_mode:
-            print(f"[AnalyzeImageTool] 开始分析图片: {image_url[:50]}...")
-
-        try:
-            response = await self.vision_provider.analyze(image_url, prompt)
-
-            if debug_mode:
-                print(f"[AnalyzeImageTool] 分析完成: {response.content[:100]}...")
-
-            return response.content
-        except Exception as e:
-            error_msg = f"图片分析失败: {str(e)}"
-            if debug_mode:
-                print(f"[AnalyzeImageTool] {error_msg}")
-            return error_msg
+    ) -> ToolResult:
+        """模型只能选当前消息的附件编号，不能把网页或历史中的 URL 交给识图服务。"""
+        image_url = runtime.context.images[image_index - 1]
+        response = await self.vision_provider.analyze(image_url, prompt)
+        if not response.content.strip():
+            return ToolResult("没有识别出图片内容。", status="无结果")
+        return ToolResult(response.content, summary=f"识别了第 {image_index} 张图片")

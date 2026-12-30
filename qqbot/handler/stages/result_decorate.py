@@ -8,6 +8,8 @@
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
+from aiocqhttp.message import escape
+
 from qqbot.handler.pipeline.stage import Stage
 
 if TYPE_CHECKING:
@@ -45,7 +47,8 @@ class ResultDecorateStage(Stage):
         if not text:
             return
 
-        # @ 回复（群聊）
+        # 外部资料、模型正文和命令回复都只能作为文本发送。受信的 @ 组件在转义之后追加。
+        text = escape(text, escape_comma=False)
         if event.is_group and self.reply_with_mention and event.is_wake:
             text = f"[CQ:at,qq={event.sender_id}]\n{text}"
 

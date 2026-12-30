@@ -14,7 +14,17 @@ from qqbot.config.settings import load_settings
 from qqbot.memory import SessionManager, PersonaManager, PersonaScope
 
 if TYPE_CHECKING:
+    from qqbot.handler.event.message_event import QqMessageEvent
     from qqbot.memory import ConversationManager
+
+
+# 这些命令会改变全群共用的状态。普通成员仍可聊天、查看模型和人设列表。
+GROUP_MANAGEMENT_COMMANDS = {
+    "/切换模型": "切换本群模型",
+    "/切换人设": "切换本群人设",
+    "/新对话": "在本群开启新对话",
+    "/切换对话": "切换本群对话",
+}
 
 
 @dataclass
@@ -27,64 +37,29 @@ class CommandResult:
 
 
 async def process_command(
-    content: str,
-    session_type: str,
-    session_id: str,
+    event: "QqMessageEvent",
     persona_manager: PersonaManager,
-    session_manager: "SessionManager" = None,
-    conversation_manager: "ConversationManager" = None,
-    model_alias: str | None = None,
-    is_admin: bool = False,
+    session_manager: SessionManager,
+    conversation_manager: "ConversationManager | None" = None,
 ) -> CommandResult:
-    """
-    检测并处理命令
-
-    Args:
-        content: 消息内容
-        session_type: 会话类型（"group" 或 "private"）
-        session_id: 会话ID
-        persona_manager: 人设管理器实例
-        session_manager: 会话管理器实例（可选，切换人设时需要）
-        conversation_manager: 对话管理器实例（可选，对话管理时需要）
-        model_alias: 本会话保存的模型别名，None 表示跟随默认值
-        is_admin: 群主或管理员，由事件中的群角色决定
-
-    Returns:
-        CommandResult 对象，包含执行结果
-    """
+    """从同一个事件读取命令、会话和角色。普通消息交还聊天流程，被拒绝的命令不创建会话。"""
     # 适配器已分离 @ 组件。只从正文开头识别命令，避免引用别人说的切换命令时误执行。
-    content = content.strip()
+    content = event.message_str.strip()
 
     if not content.startswith("/"):
-        return CommandResult(
-            is_command=False,
-            success=False,
-            message="",
-        )
+        return CommandResult(False, False, "")
 
     parts = content.split(maxsplit=2)
     command = parts[0]
-    # 处理 /人设列表 命令
-    if command == "/人设列表":
-        return _handle_list(session_type, session_id, persona_manager)
+    if event.is_group and not event.is_admin and command in GROUP_MANAGEMENT_COMMANDS:
+        action = GROUP_MANAGEMENT_COMMANDS[command]
+        return CommandResult(True, False, f"只有群主或管理员可以{action}。")
 
-    # 处理 /切换人设 命令
-    if command == "/切换人设":
-        if len(parts) < 2:
-            return CommandResult(
-                is_command=True,
-                success=False,
-                message="❌ 请指定人设名称\n\n用法：/切换人设 人设名称\n💡 使用 /人设列表 查看可用人设",
-            )
-        persona_name = parts[1]
-        return await _handle_switch(session_type, session_id, persona_name, persona_manager, session_manager)
-
-    # === 新增：对话管理命令 ===
     if command == "/新对话":
-        return _handle_new_conversation(session_id, conversation_manager)
+        return _handle_new_conversation(event.session_id, conversation_manager)
 
     if command == "/对话列表":
-        return _handle_list_conversations(session_id, conversation_manager)
+        return _handle_list_conversations(event.session_id, conversation_manager)
 
     if command == "/切换对话":
         if len(parts) < 2:
@@ -94,24 +69,32 @@ async def process_command(
                 message="❌ 请指定对话ID\n\n用法：/切换对话 对话ID\n💡 使用 /对话列表 查看所有对话",
             )
         conv_id = parts[1]
-        return _handle_switch_conversation(session_id, conv_id, conversation_manager)
+        return _handle_switch_conversation(event.session_id, conv_id, conversation_manager)
 
-    if command == "/模型列表":
-        return _handle_list_models(model_alias)
+    # 首条消息也可能是切换命令。通过授权后才为这些命令查询或创建会话。
+    if command in ("/人设列表", "/切换人设", "/模型列表", "/切换模型"):
+        if event.is_group:
+            conv = session_manager.get_or_create_group_session(event.group_id, event.sender_id)
+        else:
+            conv = session_manager.get_or_create_private_session(event.sender_id)
 
-    if command == "/切换模型":
-        if session_type == "group" and not is_admin:
-            return CommandResult(True, False, "只有群主或管理员可以切换本群模型。")
-        if len(parts) != 2:
-            return CommandResult(True, False, "请使用 /切换模型 别名 或 /切换模型 默认。")
-        if session_manager is None:
-            return CommandResult(True, False, "会话管理器未启用。")
-        return _handle_switch_model(parts[1], session_id, session_manager)
+        if command == "/人设列表":
+            return _handle_list(conv.session_type, conv.session_id, persona_manager)
+        if command == "/模型列表":
+            return _handle_list_models(conv.model_alias)
+        if command == "/切换模型":
+            if len(parts) != 2:
+                return CommandResult(True, False, "请使用 /切换模型 别名 或 /切换模型 默认。")
+            return _handle_switch_model(parts[1], conv.session_id, session_manager)
+        if command == "/切换人设":
+            if len(parts) != 2:
+                return CommandResult(True, False, "请使用 /切换人设 人设名称。")
+            return await _handle_switch(conv.session_type, conv.session_id, parts[1], persona_manager, session_manager)
 
     return CommandResult(
         is_command=True,
         success=False,
-        message=f"❌ 未知命令：{command}\n\n可用命令：\n/人设列表 - 查看可用人设\n/切换人设 人设名称 - 切换人设\n/新对话 - 创建新对话\n/对话列表 - 查看对话列表\n/切换对话 对话ID - 切换对话\n/模型列表 - 查看可用模型\n/切换模型 别名 - 只切换当前会话\n/切换模型 默认 - 恢复默认模型",
+        message="❌ 未知命令。\n\n可用命令：\n/人设列表 - 查看可用人设\n/切换人设 人设名称 - 切换人设\n/新对话 - 创建新对话\n/对话列表 - 查看对话列表\n/切换对话 对话ID - 切换对话\n/模型列表 - 查看可用模型\n/切换模型 别名 - 只切换当前会话\n/切换模型 默认 - 恢复默认模型",
     )
 
 
@@ -191,12 +174,10 @@ async def _handle_switch(
     session_id: str,
     persona_name: str,
     persona_manager: PersonaManager,
-    session_manager: "SessionManager" = None,  # [新增] 会话管理器
+    session_manager: SessionManager,
 ) -> CommandResult:
     """
     处理 /切换人设 命令
-
-    [修改] 改为异步函数，支持压缩操作
 
     Args:
         session_type: 会话类型（"group" 或 "private"）
@@ -218,34 +199,16 @@ async def _handle_switch(
             message=f"❌ 未找到人设「{persona_name}」\n\n💡 使用 /人设列表 查看可用人设",
         )
 
-    # 检查作用域是否匹配
-    if session_type == "group":
-        # 群聊只能使用 GROUP 或 BOTH 作用域的人设
-        if persona.scope not in [PersonaScope.GROUP, PersonaScope.BOTH]:
-            return CommandResult(
-                is_command=True,
-                success=False,
-                message=f"❌ 人设「{persona_name}」不能在群聊中使用\n\n💡 使用 /人设列表 查看可用人设",
-            )
-        # [修改] 如果有 session_manager，使用异步切换方法
-        if session_manager:
-            success = await session_manager.switch_persona(session_id, persona_name)
-        else:
-            success = persona_manager.set_persona(session_id, persona_name)
-    else:
-        # 私聊只能使用 PRIVATE 或 BOTH 作用域的人设
-        if persona.scope not in [PersonaScope.PRIVATE, PersonaScope.BOTH]:
-            return CommandResult(
-                is_command=True,
-                success=False,
-                message=f"❌ 人设「{persona_name}」不能在私聊中使用\n\n💡 使用 /人设列表 查看可用人设",
-            )
-        # [修改] 如果有 session_manager，使用异步切换方法
-        if session_manager:
-            success = await session_manager.switch_persona(session_id, persona_name)
-        else:
-            success = persona_manager.set_persona(session_id, persona_name)
+    # 即使有群管理权，也不能把仅供私聊的人设设置到群里，反之亦然。
+    scope = PersonaScope(session_type)
+    if persona.scope not in (scope, PersonaScope.BOTH):
+        return CommandResult(
+            is_command=True,
+            success=False,
+            message=f"❌ 人设「{persona_name}」不能在{_get_scope_text(scope)}中使用\n\n💡 使用 /人设列表 查看可用人设",
+        )
 
+    success = await session_manager.switch_persona(session_id, persona_name)
     if success:
         # 加载人设内容以获取角色名称
         persona_manager._load_persona_content(persona)
@@ -385,7 +348,8 @@ def _handle_switch_conversation(
             message="❌ 对话管理功能未启用",
         )
 
-    conversation_manager.switch_conversation(session_id, conv_id)
+    if not conversation_manager.switch_conversation(session_id, conv_id):
+        return CommandResult(True, False, "本会话中没有找到该对话。")
     return CommandResult(
         is_command=True,
         success=True,

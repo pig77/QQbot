@@ -40,7 +40,6 @@ class QqMessageEvent:
     # 事件状态
     is_wake: bool = False       # 是否唤醒
     is_at_me: bool = False      # 是否 @ 机器人
-    role: str = "member"        # 发送者角色
     
     # 结果（内部使用）
     _result: MessageEventResult | None = field(default=None, repr=False)
@@ -81,6 +80,12 @@ class QqMessageEvent:
         """是否私聊"""
         return self.group_id is None
     
+    @property
+    def role(self) -> str:
+        """只信任适配器从已认证群事件中取得的角色。私聊、缺失或未知角色均无群管理权限。"""
+        role = getattr(self.raw_message.sender, "role", None)
+        return role if self.is_group and role in ("admin", "owner") else "member"
+
     @property
     def is_admin(self) -> bool:
         """是否管理员"""

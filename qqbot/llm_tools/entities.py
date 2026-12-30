@@ -4,6 +4,7 @@
 """
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 
 @dataclass
@@ -23,14 +24,11 @@ class SearchResult:
 
 @dataclass
 class ToolResult:
-    """
-    工具执行结果
-    
-    工具可以返回此结构化对象，包含返回给 LLM 的文本和可选的搜索来源。
-    
-    Attributes:
-        text: 返回给 LLM 的文本
-        search_sources: 搜索来源列表（可选）
+    """text 只给本轮模型阅读，保存历史时只取服务端确定的状态和简短说明。
+
+    summary 只写数量、图片序号等事实，禁止拼入搜索原文、用户记忆或附件地址。
     """
     text: str
+    status: Literal["成功", "无结果", "失败", "未执行"] = "成功"
+    summary: str = ""
     search_sources: list[SearchResult] = field(default_factory=list)

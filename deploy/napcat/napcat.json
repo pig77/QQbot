@@ -1,27 +1,22 @@
 {
-  "http": {
-    "enable": false,
-    "host": "",
-    "port": 3000,
-    "secret": "",
-    "enableHeart": false,
-    "enablePost": false,
-    "postUrls": []
-  },
-  "ws": {
-    "enable": false
-  },
-  "reverseWs": {
-    "enable": true,
-    "urls": [
-      "ws://localhost:6199/ws"
-    ]
-  },
-  "debug": false,
-  "heartInterval": 30000,
-  "messagePostFormat": "array",
-  "enableLocalFile2Url": true,
-  "musicSignUrl": "",
-  "reportSelfMessage": false,
-  "token": ""
+  "network": {
+    "httpServers": [],
+    "httpSseServers": [],
+    "httpClients": [],
+    "websocketServers": [],
+    "websocketClients": [
+      {
+        "name": "qqbot",
+        "enable": true,
+        "url": "ws://127.0.0.1:6199/ws",
+        "messagePostFormat": "array",
+        "reportSelfMessage": false,
+        "reconnectInterval": 5000,
+        "token": "",
+        "debug": false,
+        "heartInterval": 30000
+      }
+    ],
+    "plugins": []
+  }
 }

@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .entities import ToolResult
+
 
 @dataclass
 class ToolParameter:
@@ -12,6 +14,25 @@ class ToolParameter:
     enum: Optional[list] = None
     default: Any = None
     required: bool = True
+    max_length: int = 500
+    minimum: int | None = None
+    maximum: int | None = None
+
+    def accepts(self, value: Any) -> bool:
+        """只接受已声明的业务类型。布尔值在 Python 中也是整数，必须单独区分。"""
+        if self.enum is not None and value not in self.enum:
+            return False
+        if self.type == "string":
+            return isinstance(value, str) and bool(value.strip()) and len(value) <= self.max_length
+        if self.type == "boolean":
+            return type(value) is bool
+        if self.type == "integer":
+            return (
+                type(value) is int
+                and (self.minimum is None or value >= self.minimum)
+                and (self.maximum is None or value <= self.maximum)
+            )
+        return False
 
 
 @dataclass
@@ -20,6 +41,16 @@ class ToolDefinition:
     name: str
     description: str
     parameters: list[ToolParameter] = field(default_factory=list)
+
+    def accepts(self, arguments: dict) -> bool:
+        """模型只能提交参数表里的字段，额外的角色、会话或运行时参数一律拒绝。"""
+        params = {p.name: p for p in self.parameters}
+        if not isinstance(arguments, dict) or not arguments.keys() <= params.keys():
+            return False
+        return all(
+            p.accepts(arguments[p.name]) if p.name in arguments else not p.required
+            for p in self.parameters
+        )
     
     def to_openai_schema(self) -> dict:
         """转换为 OpenAI 工具格式"""
@@ -33,6 +64,12 @@ class ToolDefinition:
             }
             if param.enum:
                 prop["enum"] = param.enum
+            if param.type == "string":
+                prop["maxLength"] = param.max_length
+            if param.minimum is not None:
+                prop["minimum"] = param.minimum
+            if param.maximum is not None:
+                prop["maximum"] = param.maximum
             properties[param.name] = prop
             
             if param.required:
@@ -47,6 +84,7 @@ class ToolDefinition:
                     "type": "object",
                     "properties": properties,
                     "required": required,
+                    "additionalProperties": False,
                 },
             },
         }
@@ -62,16 +100,8 @@ class BaseTool(ABC):
         pass
     
     @abstractmethod
-    async def execute(self, **kwargs) -> str:
-        """
-        执行工具
-        
-        Args:
-            **kwargs: 工具参数
-            
-        Returns:
-            str: 执行结果（返回给 LLM）
-        """
+    async def execute(self, **kwargs) -> ToolResult | str:
+        """聊天入口注册的工具返回 ToolResult，其他独立工具可返回文本。"""
         pass
     
     def get_openai_schema(self) -> dict:

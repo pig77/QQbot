@@ -5,6 +5,7 @@ import random
 import httpx
 
 from qqbot.llm_tools.base import BaseTool, ToolDefinition, ToolParameter
+from qqbot.llm_tools.entities import ToolResult
 
 
 class QQMusicTool(BaseTool):
@@ -73,22 +74,16 @@ class QQMusicTool(BaseTool):
         singer: str = None,
         is_random: bool = False,
         **kwargs,
-    ) -> str:
-        song_name = kwargs.get("song_name") if song_name is None else song_name
-        singer = kwargs.get("singer") if singer is None else singer
-        is_random = kwargs.get("is_random", is_random)
-
+    ) -> ToolResult:
+        """只接受歌名、歌手和随机推荐开关，无需读取运行时身份。"""
         search_parts = []
         if singer:
             search_parts.append(singer)
         if song_name:
             search_parts.append(song_name)
 
-        if not search_parts:
-            if is_random:
-                search_keyword = random.choice(["热歌榜", "流行", "孙燕姿", "经典", "治愈", "日语", "英语", "粤语"])
-            else:
-                return "错误：LLM 未提供任何搜索关键词。"
+        if not search_parts and is_random:
+            search_keyword = random.choice(["热歌榜", "流行", "孙燕姿", "经典", "治愈", "日语", "英语", "粤语"])
         else:
             search_keyword = " ".join(search_parts)
 
@@ -121,17 +116,24 @@ class QQMusicTool(BaseTool):
 
             async with httpx.AsyncClient() as client:
                 response = await client.get(url, params=params, headers=headers, timeout=10.0)
+                response.raise_for_status()
                 result = response.json()
 
-                song_list = result.get('req_1', {}).get('data', {}).get('body', {}).get('song', {}).get('list', [])
+                # 只有服务成功返回空列表才能判断没有匹配歌曲。
+                if result.get("code", 0) or result["req_1"].get("code", 0):
+                    return ToolResult("点歌服务暂时不可用。", status="失败")
+                song_list = result["req_1"]["data"]["body"]["song"]["list"]
+                if not isinstance(song_list, list):
+                    return ToolResult("点歌服务返回的数据不完整。", status="失败")
                 if not song_list:
-                    return f"抱歉，没有找到关于 '{search_keyword}' 的歌曲。"
+                    return ToolResult(f"抱歉，没有找到关于 '{search_keyword}' 的歌曲。", status="无结果")
 
                 selected_song = random.choice(song_list) if is_random else song_list[0]
 
                 song_mid = selected_song.get('mid')
-                song_id = selected_song.get('id')
                 song_title = selected_song.get('name')
+                if not song_mid or not song_title:
+                    return ToolResult("缺少歌曲编号或名称，无法生成卡片。", status="失败")
                 singers = selected_song.get('singer', [])
                 singer_names = [s.get('name', '') for s in singers]
                 actual_singer = ' / '.join(singer_names) if singer_names else '未知歌手'
@@ -147,8 +149,7 @@ class QQMusicTool(BaseTool):
                     f"{result_prefix}\n" f"歌名：{song_title}\n" f"歌手：{actual_singer}\n" f"专辑：{album_name}"
                 )
 
-                return f"[MUSIC_CARD]{card_json}[/MUSIC_CARD]\n{text_info}"
+                return ToolResult(f"[MUSIC_CARD]{card_json}[/MUSIC_CARD]\n{text_info}", summary="找到歌曲并生成卡片")
 
-        except Exception as e:
-            print(e)
-            return f"音乐工具执行出错: {str(e)}"
+        except Exception:
+            return ToolResult("点歌服务暂时不可用。", status="失败")

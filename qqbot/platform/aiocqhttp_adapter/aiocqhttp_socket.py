@@ -1,211 +1,141 @@
-# coding = utf8
-"""
-Aiocqhttp 适配器
-
-适用于 OneBot V11 标准的消息平台适配器，支持反向 WebSockets。
-"""
+"""NapCat 的 OneBot v11 反向 WebSocket 入口。"""
 
 import itertools
-import time
+import re
 
-from aiocqhttp import Event, CQHttp
+from aiocqhttp import CQHttp, Event
+from quart import abort, has_websocket_context, websocket
 
+from qqbot.config.settings import load_settings
 from qqbot.handler.queue.message_bus import MessageBus
-from qqbot.handler.queue.message_queue import MessageQueue
 from qqbot.platform.registry import register_platform_adapter
-from qqbot.platform.schemas.components import ComponentTypes, At, Image
+from qqbot.platform.schemas.components import At, Image, Plain
 from qqbot.platform.schemas.message_type import MessageType
-from qqbot.platform.schemas.qqbot_message import (
-    QqBotMessage,
-    MessageMember,
-)
+from qqbot.platform.schemas.qqbot_message import Group, MessageMember, QqBotMessage
+
+
+def _valid_id(value: str) -> bool:
+    """QQ 号和群号统一使用正整数字符串，避免同一编号因前导零等写法产生多个会话。"""
+    return bool(re.fullmatch(r"[1-9][0-9]{0,19}", value))
 
 
 @register_platform_adapter(
     "AiocqhttpAdapter",
     "适用于 OneBot V11 标准的消息平台适配器，支持反向 WebSockets。",
 )
-class AiocqhttpAdapter(MessageQueue):
-    """
-    websocket服务
-    """
+class AiocqhttpAdapter:
+    """一个通用 WebSocket 同时接收消息和发送回复，由消息总线管理队列。"""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.host = "0.0.0.0"  # 服务监听地址
-        self.port = 6199  # 服务监听端口
+        settings = load_settings()
+        token = settings.onebot_access_token.get_secret_value()
+        # aiocqhttp 收到空令牌会跳过校验，因此在启动监听前先拒绝空配置。
+        if not token.strip():
+            raise ValueError("请在 .env 和 NapCat 反向 WebSocket 客户端中配置相同的 ONEBOT_ACCESS_TOKEN")
+
+        self.host = settings.onebot_host
+        self.port = settings.onebot_port
         self.bot = CQHttp(
-            import_name="my_bot",
+            import_name=__name__,
             api_timeout_sec=60,
-            use_ws_reverse=True,
+            access_token=token,
+            server_app_kwargs={"static_folder": None},
         )
-        self.message_bus = MessageBus()  # 消息总线
+        self.message_bus = MessageBus()
         self.message_bus.bot = self.bot
 
-        @self.bot.on_message("private")
-        async def private(event: Event):
-            """
-            接收私聊消息
-            Args:
-                event:
-            """
-            try:
-                qbm = await self._receive_message(event)
-                if qbm:
-                    await self._handle_message(qbm)
-            except Exception as e:
-                raise ValueError(e)
+        @self.bot.server_app.before_request
+        async def reject_http():
+            # 库内置的 HTTP POST 上报入口不受 WebSocket 令牌保护，本项目不使用它。
+            abort(404)
 
-        @self.bot.on_message("group")
-        async def group(event: Event):
-            """
-            接收群聊消息
-            """
-            try:
-                qbm = await self._receive_message(event)
-                if qbm:
-                    await self._handle_message(qbm)
-            except Exception as e:
-                raise ValueError(e)
+        @self.bot.server_app.before_websocket
+        async def check_source():
+            # 先限制连接来源和入口，再由 aiocqhttp 校验 Authorization，成功后才会分发事件。
+            if websocket.path not in ("/ws", "/ws/"):
+                abort(404)
+            client = websocket.scope.get("client")
+            if not client or client[0] not in settings.onebot_allowed_ips:
+                abort(403)
+            if websocket.headers.get("X-Client-Role", "").lower() != "universal":
+                abort(403)
+            if not _valid_id(websocket.headers.get("X-Self-ID", "")):
+                abort(400)
 
-    async def _receive_message(self, event: Event):
-        """
-        接收机器人消息并传给agent处理
-        Returns:
-            qbm: QqBotMessage结构
-            content: llm返回的回答
+        @self.bot.on_message("private", "group")
+        async def receive(event: Event):
+            # 事件必须来自已通过握手的连接，正文或外部传入的会话编号不参与授权。
+            if not has_websocket_context() or event.post_type != "message":
+                return
+            if str(event.self_id) != websocket.headers["X-Self-ID"]:
+                return
+            message = await self._from_json_to_qqbot_message(event)
+            if not message or message.sender.user_id == "2854196310":  # 忽略 QQ 管家
+                return
+            if message.type == MessageType.GROUP_MESSAGE and not message.is_at_me:
+                return
+            self.message_bus.queue.put_nowait(message)
 
-        """
-        # 过滤心跳
-        if event.post_type == "meta_event":
+    async def _from_json_to_qqbot_message(self, event: Event) -> QqBotMessage | None:
+        """核对 OneBot 身份字段并构建会话。拒绝身份冲突或结构异常的事件，不打印原始消息。"""
+        if event.message_type not in ("private", "group") or not isinstance(event.sender, dict):
+            return None
+        self_id = str(event.self_id)
+        user_id = str(event.user_id)
+        if not _valid_id(self_id) or not _valid_id(user_id) or user_id == self_id:
+            return None
+        if user_id != str(event.sender.get("user_id")) or not isinstance(event.message, list):
             return None
 
-        # 消息
-        if event.post_type == "message":
-            print("\n")
-            print(event)
-            print("\n")
-            # 组装qqbot消息对象
-            qbm = await self._from_json_to_qqbot_message(event)
-
-            if qbm.sender.user_id == "2854196310":
-                # 屏蔽qq管家消息
-                return None
-
-            # 群聊消息检测：只有@机器人才响应
-            if qbm.type == MessageType.GROUP_MESSAGE and not qbm.is_at_me:
-                return None
-
-            return qbm
-
-        else:
+        # 只有已认证群事件的 sender.role 可以授予管理权限。私聊、缺失或未知角色均按普通成员处理。
+        is_group = event.message_type == "group"
+        group_id = str(event.group_id) if is_group else None
+        if group_id is not None and not _valid_id(group_id):
             return None
-
-    async def _from_json_to_qqbot_message(
-        self,
-        event: Event,
-        get_reply=True,
-    ) -> QqBotMessage:
-        """
-        组装qqbot消息对象
-        Args:
-            event: onebot 传输参数
-            get_reply: 是否获取回复消息。这个参数是为了防止多个回复嵌套。
-
-        Returns:
-
-        """
-        assert event.sender is not None
-        qbm = QqBotMessage()
-
-        qbm.self_id = str(event.self_id)  # 机器人uid
-        qbm.sender = MessageMember(
-            user_id=str(event.sender.get("user_id")),
-            nickname=str(event.sender.get("nickname", "N/A")),
-            # 仅取 OneBot 发送者字段，正文和昵称中的自称不参与授权。
-            role=event.sender.get("role") or "member",
+        anonymous = getattr(event, "sub_type", None) == "anonymous" or getattr(event, "anonymous", None) is not None
+        role = event.sender.get("role") if is_group and not anonymous else None
+        sender = MessageMember(
+            user_id=user_id,
+            nickname=str(event.sender.get("nickname") or ""),
+            role=role if role in ("owner", "admin") else "member",
         )
-        # 群组消息
-        if event.message_type == "group":
-            qbm.type = MessageType.GROUP_MESSAGE
-            qbm.group_id = str(event.group_id)
-            qbm.group.group_id = str(event.group_id)
-            qbm.group.group_name = str(event.group_name)
-        if event.message_type == "private":
-            # 私聊消息
-            qbm.type = MessageType.FRIEND_MESSAGE
-
-        # 会话id
-        qbm.session_id = str(
-            f"group_{event.group_id}" if not qbm.type == MessageType.FRIEND_MESSAGE else f"private_{qbm.sender.user_id}"
+        message = QqBotMessage(
+            self_id=self_id,
+            sender=sender,
+            type=MessageType.GROUP_MESSAGE if is_group else MessageType.FRIEND_MESSAGE,
+            group_id=group_id,
+            session_id=f"group_{group_id}" if is_group else f"private_{user_id}",
+            message_id=str(event.message_id),
+            raw_message=event,
         )
+        if group_id:
+            message.group = Group(group_id=group_id, group_name=event.group_name)
 
-        # 消息id
-        qbm.message_id = event.message_id
-        # 消息列表
-        qbm.message = []
-        qbm.message_str = ""
-
-        message_str = ""
-        if not isinstance(event.message, list):
-            err = f"无法识别的消息类型: {event.message!s}，此条消息将被忽略，请将其配置文件中的 消息格式 更改为 array。"
-            qbm.err_msg = err
-            raise ValueError(err)
-
-        # 按消息段类型类型适配
-        for msg_type, msg_data in itertools.groupby(event.message, key=lambda x: x["type"]):
-            if msg_type == "text":
-                current_text = "".join(msg["data"]["text"] for msg in msg_data).strip()
-                if not current_text:
-                    # 如果文本段为空，则跳过
-                    continue
-                message_str += current_text
-                qbm.message.append(ComponentTypes[msg_type](text=current_text))
-            elif msg_type == "at":
-                # 解析@消息，检测是否@了机器人
-                for msg in msg_data:
-                    at_qq = str(msg["data"].get("qq", ""))
-                    # 检查是否@了机器人（self_id 是机器人的ID）
-                    if at_qq == str(qbm.self_id):
-                        qbm.is_at_me = True
-                        print(f"🔔 [@提醒] {qbm.sender.nickname}(@{qbm.sender.user_id}) 在群里@了机器人")
-                    # 将@消息添加到消息链
-                    at = At(
-                        qq=qbm.sender.user_id,
-                        nickname=qbm.sender.nickname,
-                    )
-                    qbm.message.append(at)
-
-            elif msg_type == "image":
-                # 解析图片消息
-                for msg in msg_data:
-                    image_url = msg["data"].get("url") or msg["data"].get("file", "")
-                    if image_url:
-                        qbm.images.append(image_url)
-                        print(f"📷 [图片消息] 收到图片: {image_url[:50]}...")
-                        # 将图片信息添加到消息链
-                        qbm.message.append(Image(url=image_url))
-
-            else:
-                # todo 暂时只做纯文本
-                pass
-
-        qbm.timestamp = int(time.time())
-        qbm.message_str = message_str
-        qbm.raw_message = event
-        # print(qbm)
-        return qbm
-
-    async def _handle_message(self, qbm):
-        """将消息放入队列"""
-        self.message_bus.queue.put_nowait(qbm)
+        # 只识别 OneBot 的结构化消息段，正文里手写的 @ 或角色声明不会改变身份或唤醒状态。
+        if any(not isinstance(part, dict) or not isinstance(part.get("data"), dict) for part in event.message):
+            return None
+        for kind, parts in itertools.groupby(event.message, key=lambda part: part.get("type")):
+            if kind == "text":
+                text = "".join(str(part["data"].get("text", "")) for part in parts).strip()
+                if text:
+                    message.message_str += text
+                    message.message.append(Plain(text=text))
+            elif kind == "at":
+                for part in parts:
+                    target = str(part["data"].get("qq", ""))
+                    if target == self_id:
+                        message.is_at_me = True
+                    message.message.append(At(qq=target))
+            elif kind == "image":
+                for part in parts:
+                    data = part["data"]
+                    url = data.get("url") or data.get("file")
+                    if isinstance(url, str) and url:
+                        message.images.append(url)
+                        message.message.append(Image(url=url))
+        return message
 
     async def run(self):
-        """
-        运行服务
-        """
-        # 启动消费者
+        """先启动队列消费者，再监听 NapCat 的反向 WebSocket 连接。"""
         await self.message_bus.start_consumer()
-
-        # 启动 aiocqhttp 服务（阻塞）
         await self.bot.run_task(host=self.host, port=self.port)

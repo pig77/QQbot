@@ -100,7 +100,8 @@ class LLMSummaryCompressor(BaseCompressor):
         if summary:
             lines.append(f"历史压缩消息: {summary}")
         lines.append("最新轮次消息：")
+        role_name = {"user": "用户", "assistant": "助手", "system": "系统"}
         for msg in messages:
-            role_name = {"user": "用户", "assistant": "助手", "system": "系统"}
-            lines.append(f"{role_name.get(msg.role, msg.role)}: {msg.content}")
+            # 摘要与聊天使用同一份历史，避免压缩时把实际查询误写成模型猜测。
+            lines.append(f"{role_name.get(msg.role, msg.role)}: {msg.to_message().content}")
         return "\n".join(lines)

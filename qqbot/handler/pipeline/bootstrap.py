@@ -20,27 +20,14 @@ if TYPE_CHECKING:
     from qqbot.handler.config.handler_config import HandlerConfig
 
 
-# 内置 Stage 模块列表（按执行顺序）
-_BUILTIN_STAGE_MODULES = (
-    "qqbot.handler.stages.waking_check",  # 唤醒检查
-    "qqbot.handler.stages.whitelist_check",  # 白名单检查
-    "qqbot.handler.stages.rate_limit",  # 限流检查
-    "qqbot.handler.stages.content_safety",  # 内容安全检查
-    "qqbot.handler.stages.preprocess",  # 预处理
-    "qqbot.handler.stages.process",  # 核心处理
-    "qqbot.handler.stages.result_decorate",  # 结果装饰
-    "qqbot.handler.stages.respond",  # 发送响应
-)
-
-
 async def _enable_memory(ctx: PipelineContext, settings: Settings) -> None:
     """只在显式启用向量后才创建客户端和后台保存队列。普通聊天历史始终由 SQLite 管理。"""
-    if settings.embedding_provider == "off":
+    if settings.embedding_provider == "off" or not settings.tool_roles.query_memory:
         return
 
     from qqbot.llm.embedding_providers import OllamaEmbeddingProvider, QwenEmbeddingProvider
     from qqbot.llm.embedding_providers.config import OllamaEmbeddingConfig, QwenEmbeddingConfig
-    from qqbot.llm_tools.memory_tool import SaveMemoryTool, QueryMemoryTool
+    from qqbot.llm_tools.memory_tool import QueryMemoryTool
     from qqbot.memory_store import MemoryStore, MemoryStoreConfig
 
     if settings.embedding_provider == "ollama":
@@ -61,17 +48,17 @@ async def _enable_memory(ctx: PipelineContext, settings: Settings) -> None:
     # 清理时顺序相反，先排空待保存的记忆，再关闭向量客户端。
     ctx.resources.push_async_callback(store.stop)
     ctx.memory_store = store
-    ctx.tool_manager.register(SaveMemoryTool(store))
     ctx.tool_manager.register(QueryMemoryTool(store))
 
 
 def _register_tools(ctx: PipelineContext, settings: Settings) -> None:
-    """按各自的依赖注册工具。识图和生图必须显式提供自己的密钥，不能读取聊天客户端。"""
+    """按服务依赖注册。文件读写、记忆写入与付费生图未开放给聊天模型。"""
+    roles = settings.tool_roles
     ctx.tool_manager.register(QQMusicTool())
-    if settings.tavily_api_key:
+    if roles.tavily_search and settings.tavily_api_key:
         ctx.tool_manager.register(SearchTool(settings.tavily_api_key.get_secret_value()))
 
-    if settings.vision_model and settings.vision_api_key:
+    if roles.analyze_image and settings.vision_model and settings.vision_api_key:
         from qqbot.llm.vision_providers import QwenVisionProvider
         from qqbot.llm.vision_providers.config import QwenVisionConfig
         from qqbot.llm_tools.vision_tool import AnalyzeImageTool
@@ -81,16 +68,6 @@ def _register_tools(ctx: PipelineContext, settings: Settings) -> None:
         ))
         ctx.resources.push_async_callback(vision.close)
         ctx.tool_manager.register(AnalyzeImageTool(vision))
-
-    if settings.image_gen_model and settings.image_gen_api_key:
-        from qqbot.llm.image_gen_providers import QwenImageGenProvider
-        from qqbot.llm.image_gen_providers.config import QwenImageGenConfig
-        from qqbot.llm_tools.image_gen_tool import GenerateImageTool
-
-        image_gen = QwenImageGenProvider(QwenImageGenConfig(
-            api_key=settings.image_gen_api_key.get_secret_value(), model=settings.image_gen_model,
-        ))
-        ctx.tool_manager.register(GenerateImageTool(image_gen))
 
 
 async def create_pipeline_context(config: "HandlerConfig", bot=None) -> PipelineContext:
@@ -123,7 +100,7 @@ async def create_pipeline_context(config: "HandlerConfig", bot=None) -> Pipeline
         context_manager=ContextManager(config=memory_config, llm_provider=summary),
         message_store=message_store,
         persona_manager=persona_manager,
-        tool_manager=ToolManager(),
+        tool_manager=ToolManager(settings.tool_roles),
         skill_manager=SkillManager(),
         bot=bot,
     )
@@ -139,27 +116,16 @@ async def create_pipeline_context(config: "HandlerConfig", bot=None) -> Pipeline
 
 
 def load_stages() -> list[Stage]:
-    """
-    加载内置 Stage
+    """按固定顺序装配管道。白名单等节点不可用时中止启动，避免跳过权限检查。"""
+    from qqbot.handler.stages import (
+        WakingCheckStage, WhitelistCheckStage, RateLimitStage, ContentSafetyStage,
+        PreprocessStage, ProcessStage, ResultDecorateStage, RespondStage,
+    )
 
-    Returns:
-        Stage 实例列表
-    """
-    import importlib
-
-    stages = []
-    for module_path in _BUILTIN_STAGE_MODULES:
-        try:
-            module = importlib.import_module(module_path)
-            class_name = "".join(word.title() for word in module_path.split(".")[-1].split("_")) + "Stage"
-            if hasattr(module, class_name):
-                stage_cls = getattr(module, class_name)
-                if isinstance(stage_cls, type) and issubclass(stage_cls, Stage) and stage_cls is not Stage:
-                    stages.append(stage_cls())
-        except Exception as e:
-            print(f"[Pipeline] 加载 Stage 失败: {module_path}, 错误: {e}")
-
-    return stages
+    return [
+        WakingCheckStage(), WhitelistCheckStage(), RateLimitStage(), ContentSafetyStage(),
+        PreprocessStage(), ProcessStage(), ResultDecorateStage(), RespondStage(),
+    ]
 
 
 async def create_pipeline(
@@ -180,11 +146,8 @@ async def create_pipeline(
 
     config = config or HandlerConfig()
 
-    # 创建上下文
-    ctx = await create_pipeline_context(config, bot)
-
-    # 加载 Stage
     stages = load_stages()
+    ctx = await create_pipeline_context(config, bot)
 
     # 初始化还没完成时，单例尚未创建，失败需要在此处清理已经启动的服务。
     try:
